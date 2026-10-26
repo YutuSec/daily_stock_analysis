@@ -30,6 +30,7 @@ PAPER_TRADING_PLAN_COMPENSATION_ENABLED=true
 PAPER_TRADING_PLAN_COMPENSATION_LOOKBACK_DAYS=30
 PAPER_TRADING_MARKET_CONTEXT_RISK_CONTROL_ENABLED=true
 PAPER_TRADING_MARKET_CONTEXT_LOOKBACK_DAYS=3
+PAPER_TRADING_RED_LIGHT_TRIAL_ENABLED=false
 PAPER_TRADING_INTRADAY_MIN_FACTOR_DOMAINS=2
 PAPER_TRADING_INTRADAY_MIN_COMPOSITE_SCORE=0.6
 PAPER_TRADING_INTRADAY_MIN_RISK_REWARD=1.2
@@ -71,7 +72,7 @@ PAPER_TRADING_CORRELATION_MIN_OVERLAP_SESSIONS=30
 
 `PAPER_TRADING_STYLE` 决定分析与执行的统一时域，不允许 LLM 在一份报告里自由混用短线目标和长线止损。`PAPER_TRADING_STYLE_OVERRIDES` 可用 JSON 对象按精确 `市场:代码` 覆盖；无市场前缀的裸代码不再参与匹配，旧配置需补齐市场。风格来自配置，不按模型写死。有效风格及参数会冻结到报告上下文、DecisionSignal、执行计划和持仓 lot，后续改配置不会改写历史。机会池候选的分析按候选筛选时冻结的机会池风格（`MARKET_OPPORTUNITY_STYLE`，留空即 `PAPER_TRADING_STYLE`）作为基础风格，由此生成的计划和 lot 冻结该风格；同会话重分析沿用源计划冻结的风格，不会被账户基础风格改写。自选股和其他来源的分析仍以 `PAPER_TRADING_STYLE` 为基础风格。详见[大盘风口机会池](market-opportunity-pool.md#限额)。
 
-策略 thesis 的普通入场确认默认需要 `2` 个相邻的实际有效交易日；同日重复只计一次，周末、休市、日历不可用和与服务器报告日期矛盾的 metadata 不增加确认。周末看多报告仅观察，不冻结已接受的旧入场；有效期内但执行证据不足的新报告冻结旧入场，过期历史报告不授权也不累计。每份证据最迟在下一实际交易日收盘失效，跨过中间交易日的候选不与今日证据拼成两次确认。
+策略 thesis 的普通入场确认默认需要 `2` 个相邻的实际有效交易日；同日重复只计一次，周末、休市、日历不可用和与服务器报告日期矛盾的 metadata 不增加确认。周末看多报告仅观察，不冻结已接受的旧入场；有效期内但执行证据不足的新报告冻结旧入场，过期历史报告不授权也不累计。每份证据最迟在下一实际交易日收盘失效，跨过中间交易日的候选不与今日证据拼成两次确认。唯一例外：机会池两日确认复核因红灯试单未放行而顺延时，被跳过的交易日（最多 2 个，须记录在复核的顺延历史中且当日大盘状态为 `risk_off`）不打断相邻关系，证据记录在 `red_light_deferred_bridge_sessions`。
 
 报告生成时所处的市场阶段与策略持有周期是两个独立概念：盘中手动分析仍采用冻结交易风格的默认周期（短线波段 `10d`、中线持仓 `swing`、趋势持有 `long`），不会仅因分析发生在连续竞价期间就被误判为日内策略。只有报告明确给出与风格兼容的合法周期时才覆盖风格默认值。
 
@@ -92,6 +93,8 @@ PAPER_TRADING_CORRELATION_MIN_OVERLAP_SESSIONS=30
 报告补偿启用时，每轮补偿先幂等执行 `bootstrap_strategy_observations`：对已有最新报告但缺少 thesis 的标的初始化观察状态，确认数为 `0`、不授权计划、不改动成交与持仓，只为后续连续性判断补齐审计基线。重复执行不会创建重复 thesis；最新报告失败或没有信号时不会回退更旧成功报告。
 
 大盘报告现在先落为带市场、交易日、来源报告、有效期和策略版本的结构化状态，再进入执行层硬风控：`normal` 允许新增风险且倍率为 `1.00`，`cautious` 仍需通过全部个股/账户门槛但新买入倍率为 `0.50`，`risk_off` 禁止开仓/加仓；缺失、陈旧、解析失败或未知状态按 `unavailable` fail-closed。正文没有风险关键词不能据此推断 `normal`。止损、止盈、T+1 待平仓、减仓和卖出永远不被大盘门禁阻断。
+
+红灯试单（`PAPER_TRADING_RED_LIGHT_TRIAL_ENABLED`，默认关闭）：开启后，主账户在当日结构化状态为新鲜的 `risk_off` 时，复用实验 B 组的 B1 规则检查沪深 300（`000300.SH`）中期趋势：收盘 ≥ MA60、MA20 不低于 5 个交易日前、当日跌幅不超过前 60 日收益率 2 倍标准差。三项都满足才放行新开仓/加仓，仓位倍率、单股上限和总仓位上限都按 0.25 缩放；任一不满足、指数数据缺失或有缺口时仍按 `risk_off` 阻断，并在原因里追加 `index_below_ma60` 等具体项。`unavailable` 或陈旧状态不受该开关影响。`/status` 的 `market_context_risk.red_light_trial` 返回本次判定结果。
 
 风格参数是风险与时域一致性的初始默认值，不是已经证明有稳定超额收益的结论。设计依据包括：上交所交易规则与交易时间/费用口径、时间序列动量的多资产证据、波动率管理对高波动降风险的证据、交易成本对高换手策略的侵蚀，以及中国股票动量结果对样本期和形成/持有窗口的敏感性。上线后应按模型 × 风格 × 市场做滚动样本外回测，不能挑选表现最好的历史区间共同调参。研究与规则来源：
 

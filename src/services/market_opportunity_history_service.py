@@ -85,6 +85,21 @@ class MarketOpportunityHistoryService:
             summary["status"] = "partial" if summary["symbols_refreshed"] or summary["symbols_skipped_current"] else "failed"
         return summary
 
+    def refresh_benchmark(self, market: str, trade_date: date, *, lookback_days: int = 120) -> Dict[str, Any]:
+        """Only backfill CSI 300 through ``trade_date``; the red-light trend check reads it."""
+
+        normalized_market = str(market or "cn").strip().lower() or "cn"
+        session_date = self._coerce_date(trade_date)
+        summary = self._summary(status="ok", market=normalized_market, trade_date=session_date, reason=None)
+        guard = self._refresh_guard(normalized_market, session_date)
+        if guard is not None:
+            summary.update(status="skipped", reason=guard)
+            return summary
+        self._refresh_index(session_date - timedelta(days=max(1, int(lookback_days))), session_date, summary)
+        if summary["index"].get("status") == "failed":
+            summary["status"] = "failed"
+        return summary
+
     def _refresh_symbol(self, target: _RefreshTarget, trade_date: date, summary: Dict[str, Any]) -> None:
         latest = self._latest_daily_date(target.variants)
         has_entry_date = self._has_daily_date(target.variants, target.as_of)

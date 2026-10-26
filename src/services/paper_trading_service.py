@@ -331,6 +331,7 @@ class PaperTradingService:
         plan_compensation_lookback_days: int = 30,
         market_context_risk_control_enabled: bool = False,
         market_context_lookback_days: int = 3,
+        red_light_trial_enabled: bool = False,
         execution_scope: str = REPORT_EXECUTION_SCOPE_PRIMARY,
     ):
         self.repo = repo or PaperTradingRepository()
@@ -401,6 +402,7 @@ class PaperTradingService:
         self.plan_compensation_lookback_days = max(1, int(plan_compensation_lookback_days))
         self.market_context_risk_control_enabled = bool(market_context_risk_control_enabled)
         self.market_context_lookback_days = max(1, int(market_context_lookback_days))
+        self.red_light_trial_enabled = bool(red_light_trial_enabled)
 
     @classmethod
     def from_config(
@@ -467,6 +469,7 @@ class PaperTradingService:
             plan_compensation_lookback_days=getattr(config, "paper_trading_plan_compensation_lookback_days", 30),
             market_context_risk_control_enabled=getattr(config, "paper_trading_market_context_risk_control_enabled", True),
             market_context_lookback_days=getattr(config, "paper_trading_market_context_lookback_days", 3),
+            red_light_trial_enabled=getattr(config, "paper_trading_red_light_trial_enabled", False),
         )
 
     @staticmethod
@@ -1058,6 +1061,68 @@ class PaperTradingService:
             MarketPhase.UNKNOWN, MarketPhase.NON_TRADING,
         }
 
+    def _red_light_deferred_gap_sessions(
+        self,
+        session,
+        *,
+        report: AnalysisHistory,
+        market: str,
+        last_session: date,
+        report_session: date,
+    ) -> Optional[List[str]]:
+        """Return the skipped sessions if every gap between two confirmations is a red-light deferral.
+
+        Only a market-opportunity follow-up report may bridge a gap.  Each
+        skipped trading session must be listed in the follow-up's recorded
+        deferral history *and* have a persisted ``risk_off`` regime row, so a
+        report cannot bridge an arbitrary gap by declaring it.  Any session that
+        was actually analysed (e.g. a watch result) is never in the deferral
+        history, so a real contradiction still breaks the confirmation.
+        """
+
+        from src.services.market_opportunity_followup_service import MAX_FOLLOWUP_DEFERRALS
+
+        try:
+            snapshot = json.loads(getattr(report, "context_snapshot", None) or "{}")
+        except (TypeError, ValueError):
+            return None
+        enhanced = snapshot.get("enhanced_context") if isinstance(snapshot, Mapping) else None
+        selection = enhanced.get("selection_context") if isinstance(enhanced, Mapping) else None
+        if not isinstance(selection, Mapping) or selection.get("source") != "market_opportunity":
+            return None
+        data_quality = selection.get("data_quality")
+        if not isinstance(data_quality, Mapping) or data_quality.get("followup_reanalysis") is not True:
+            return None
+        deferred = {str(item) for item in (data_quality.get("deferred_sessions") or []) if item}
+        if not deferred:
+            return None
+
+        gap: List[str] = []
+        cursor = last_session
+        for _ in range(MAX_FOLLOWUP_DEFERRALS + 1):
+            cursor = self._next_trading_session(market, cursor)
+            if cursor >= report_session:
+                break
+            gap.append(cursor.isoformat())
+        else:
+            return None
+        if cursor != report_session or not gap or len(gap) > MAX_FOLLOWUP_DEFERRALS:
+            return None
+        if not set(gap) <= deferred:
+            return None
+        regimes = {
+            row.session_date.isoformat(): str(row.regime or "")
+            for row in session.execute(
+                select(DailyMarketRegime).where(
+                    DailyMarketRegime.region == str(market or "").lower(),
+                    DailyMarketRegime.session_date.in_([date.fromisoformat(item) for item in gap]),
+                )
+            ).scalars().all()
+        }
+        if any(regimes.get(item) != "risk_off" for item in gap):
+            return None
+        return gap
+
     @staticmethod
     def _lock_strategy_state(session) -> None:
         """Serialize first-thesis inserts across report hooks and bootstrap."""
@@ -1374,13 +1439,29 @@ class PaperTradingService:
                                        market, date.fromisoformat(value))]
             # A months-old candidate is not the first half of today's
             # confirmation. Carry evidence only across adjacent sessions.
+            # 例外：机会池复核因红灯未放行而顺延的交易日没有做分析，不算打断相邻关系。
+            bridged_sessions: List[str] = []
             for dates in (confirmation_dates, contradiction_dates):
                 if dates:
                     last_expiry = market_context_freshness_expires_at(market, date.fromisoformat(dates[-1]))
                     next_day = (last_expiry.replace(tzinfo=timezone.utc).astimezone(
                         self._market_timezone(market)).date() if last_expiry else None)
                     if next_day is None or report_session_date > next_day:
-                        dates.clear()
+                        bridged = (
+                            self._red_light_deferred_gap_sessions(
+                                session,
+                                report=report,
+                                market=market,
+                                last_session=date.fromisoformat(dates[-1]),
+                                report_session=report_session_date,
+                            )
+                            if dates is confirmation_dates and next_day is not None
+                            else None
+                        )
+                        if bridged:
+                            bridged_sessions = bridged
+                        else:
+                            dates.clear()
             required: Optional[int] = None
 
             if stale_report:
@@ -1571,6 +1652,7 @@ class PaperTradingService:
                 "confirmation_expires_at": confirmation_expires_at.isoformat() if confirmation_expires_at else None,
                 "declared_session_date": declared_session.isoformat() if declared_session else None,
                 "verified_intraday_reanalysis": verified_intraday_reanalysis,
+                "red_light_deferred_bridge_sessions": bridged_sessions,
             }
 
             if thesis is None:
@@ -13260,20 +13342,27 @@ class PaperTradingService:
             current_time=current_time,
         )
         arm = self._experiment_arm()
-        if arm is None:
-            return {
-                "policy": "primary",
-                "arm": None,
-                "block_new_risk": bool(context.get("block_new_risk")),
-                "allocation_multiplier": float(context.get("allocation_multiplier", 1.0) or 0.0),
-                "symbol_cap_factor": 1.0,
-                "total_cap_factor": 1.0,
-                "reasons": list(context.get("reasons") or []),
-                "market_context": context,
-                "exception": None,
-                "policy_version": None,
-                "input_hash": None,
-            }
+        legacy_primary = {
+            "policy": "primary",
+            "arm": None,
+            "block_new_risk": bool(context.get("block_new_risk")),
+            "allocation_multiplier": float(context.get("allocation_multiplier", 1.0) or 0.0),
+            "symbol_cap_factor": 1.0,
+            "total_cap_factor": 1.0,
+            "reasons": list(context.get("reasons") or []),
+            "market_context": context,
+            "exception": None,
+            "policy_version": None,
+            "input_hash": None,
+        }
+        primary_red_light_trial = (
+            arm is None
+            and self.red_light_trial_enabled
+            and bool(context.get("available"))
+            and str(context.get("regime") or "") == "risk_off"
+        )
+        if arm is None and not primary_red_light_trial:
+            return legacy_primary
 
         base_symbol = float(self.max_symbol_exposure_pct or 0.0)
         base_total = float(account.max_total_exposure_pct or 0.0)
@@ -13287,9 +13376,20 @@ class PaperTradingService:
         )
         decision = evaluate_opportunity_market_policy(
             snapshot,
-            arm=arm,
+            # 主账户红灯试单复用实验 B 组的 B1 例外规则：中期趋势完好时 1/4 仓位放行。
+            arm=arm or "B",
             policy_version=OPPORTUNITY_MARKET_POLICY_VERSION,
         )
+        if primary_red_light_trial:
+            decision = self._require_index_as_of_regime_session(decision, snapshot=snapshot, context=context)
+        if primary_red_light_trial and decision.get("exception") != "red_light_trial":
+            return {
+                **legacy_primary,
+                "reasons": [*legacy_primary["reasons"], *((decision.get("trend") or {}).get("reasons") or [])],
+                "policy_version": decision.get("policy_version"),
+                "input_hash": decision.get("input_hash"),
+                "opportunity_trend": decision.get("trend"),
+            }
         symbol_cap_factor = (
             float(decision["max_symbol_exposure_pct"]) / base_symbol if base_symbol > 0 else 1.0
         )
@@ -13297,7 +13397,7 @@ class PaperTradingService:
             float(decision["max_total_exposure_pct"]) / base_total if base_total > 0 else 1.0
         )
         return {
-            "policy": "opportunity_experiment",
+            "policy": "primary_red_light_trial" if arm is None else "opportunity_experiment",
             "arm": arm,
             "block_new_risk": not bool(decision["entry_allowed"]),
             "allocation_multiplier": float(decision["allocation_multiplier"]),
@@ -13310,6 +13410,37 @@ class PaperTradingService:
             "input_hash": decision.get("input_hash"),
             "opportunity_trend": decision.get("trend"),
         }
+
+    @staticmethod
+    def _require_index_as_of_regime_session(
+        decision: Mapping[str, Any],
+        *,
+        snapshot: Mapping[str, Any],
+        context: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        """主账户红灯试单要求沪深300最新日线正好是红灯当日，指数滞后时 fail-closed。
+
+        快照把最新指数日期当作判定日；若指数尚未补到红灯交易日，趋势结论会落在
+        陈旧数据上，因此不允许放行。
+        """
+
+        result = dict(decision)
+        if result.get("exception") != "red_light_trial":
+            return result
+        if str(snapshot.get("as_of") or "") == str(context.get("session_date") or "-"):
+            return result
+        trend = dict(result.get("trend") or {})
+        trend.update(eligible=False, reasons=["index_bar_not_as_of"])
+        result.update(
+            exception=None,
+            entry_allowed=False,
+            allocation_multiplier=0.0,
+            max_symbol_exposure_pct=0.0,
+            max_total_exposure_pct=0.0,
+            reasons=["market_context_risk_off", "index_bar_not_as_of"],
+            trend=trend,
+        )
+        return result
 
     def _build_opportunity_market_snapshot(
         self,
@@ -13515,12 +13646,57 @@ class PaperTradingService:
     ) -> Dict[str, Any]:
         """Return the authoritative persisted market-regime execution gate snapshot."""
 
+        now = current_time or datetime.now(timezone.utc)
         with self.db.get_session() as session:
             snapshot = self._market_context_execution_risk_in_session(
                 session,
                 market=market,
-                current_time=current_time,
+                current_time=now,
             )
+            trial: Optional[Dict[str, Any]] = None
+            if (
+                self._experiment_arm() is None
+                and self.red_light_trial_enabled
+                and bool(snapshot.get("available"))
+                and str(snapshot.get("regime") or "") == "risk_off"
+            ):
+                policy_snapshot = self._build_opportunity_market_snapshot(
+                    session,
+                    market=market,
+                    current_time=now,
+                    context=snapshot,
+                    base_symbol_pct=float(self.max_symbol_exposure_pct or 0.0),
+                    base_total_pct=float(self.max_total_exposure_pct or 0.0),
+                )
+                decision = self._require_index_as_of_regime_session(
+                    evaluate_opportunity_market_policy(
+                        policy_snapshot,
+                        arm="B",
+                        policy_version=OPPORTUNITY_MARKET_POLICY_VERSION,
+                    ),
+                    snapshot=policy_snapshot,
+                    context=snapshot,
+                )
+                granted = decision.get("exception") == "red_light_trial"
+                trial = {
+                    "enabled": True,
+                    "granted": granted,
+                    "allocation_multiplier": float(decision.get("allocation_multiplier") or 0.0),
+                    "reasons": list(decision.get("reasons") or []),
+                    "trend": decision.get("trend"),
+                }
+                if granted:
+                    snapshot = {
+                        **snapshot,
+                        "block_new_risk": False,
+                        "allocation_multiplier": trial["allocation_multiplier"],
+                        "reasons": trial["reasons"],
+                    }
+                else:
+                    snapshot = {
+                        **snapshot,
+                        "reasons": [*(snapshot.get("reasons") or []), *((decision.get("trend") or {}).get("reasons") or [])],
+                    }
         return {
             **snapshot,
             "scope": {
@@ -13528,6 +13704,7 @@ class PaperTradingService:
                 "source": "daily_market_regimes",
                 "model": None,
             },
+            "red_light_trial": trial or {"enabled": self.red_light_trial_enabled, "granted": False},
             "fresh": bool(snapshot.get("available")) and not bool(snapshot.get("block_new_risk") and "market_context_stale" in (snapshot.get("reasons") or [])),
             "entry_allowed": not bool(snapshot.get("block_new_risk")),
         }

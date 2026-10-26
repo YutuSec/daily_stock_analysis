@@ -86,6 +86,23 @@ class BoardObservationService:
                 snapshot_hash="",
                 fetched_at=None,
             )
+        if isinstance(payload, dict) and payload.get("status") == "failed" and payload.get("as_of") is None:
+            # 数据源本身失败时没有交易日字段；记录真实错误，而不是误报为 snapshot_trade_date_missing。
+            source_reason = str(
+                payload.get("reason") or (payload.get("coverage") or {}).get("reason") or "unknown"
+            )
+            return self._persist_collect_result(
+                market=normalized_market,
+                trade_date=session_date,
+                source=self.board_source,
+                taxonomy=DEFAULT_TAXONOMY,
+                status="failed",
+                reason=f"board_source_failed:{source_reason}"[:128],
+                coverage={**dict(payload.get("coverage") or {}), "requested_trade_date": session_date.isoformat()},
+                themes=[],
+                snapshot_hash="",
+                fetched_at=payload.get("fetched_at"),
+            )
         payload_validation_error = self._validate_payload_header(payload, session_date=session_date)
         if payload_validation_error is not None:
             return self._persist_collect_result(

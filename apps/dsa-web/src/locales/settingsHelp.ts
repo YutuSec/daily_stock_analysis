@@ -1098,6 +1098,17 @@ const settingsHelpZhCN: SettingsHelpMap = {
     valueNotes: ['缺少有效大盘报告时不会自动把全部开仓关掉。'],
     impact: ['影响大盘硬风控的新鲜度。'],
   },
+  'settings.backtest.PAPER_TRADING_RED_LIGHT_TRIAL_ENABLED': {
+    title: '红灯试单',
+    summary: '大盘 risk_off 但沪深300中期趋势完好时，允许 1/4 仓位新开仓。',
+    usage: '默认关闭。开启后，红灯日只有同时满足：沪深300收盘≥MA60、MA20 不低于 5 个交易日前、当日没有超过 2 倍标准差的极端下跌，才放行新开仓。',
+    valueNotes: [
+      '仓位、单股上限、总仓位上限都按 1/4 执行；止损、T+1 和账户风控照常生效。',
+      '机会池只把红灯限量候选（MARKET_OPPORTUNITY_RISK_OFF_*）改走正常分析与两日确认。',
+      '大盘数据不可用（unavailable）时仍全部阻断。',
+    ],
+    impact: ['放松红灯日的大盘硬风控；关闭即恢复红灯全部阻断。'],
+  },
   'settings.backtest.PAPER_TRADING_INTRADAY_MIN_FACTOR_DOMAINS': {
     title: '最少通过市场因子数',
     summary: '自动开仓至少需要通过的市场因子域数量。',
@@ -2453,6 +2464,17 @@ const settingsHelpEnUS: SettingsHelpMap = {
     usage: 'Defaults to 3 days. Older market reports do not block new risk.',
     valueNotes: ['Missing valid market context does not automatically disable all entries.'],
     impact: ['Affects market-risk freshness.'],
+  },
+  'settings.backtest.PAPER_TRADING_RED_LIGHT_TRIAL_ENABLED': {
+    title: 'Red-Light Trial',
+    summary: 'Allows quarter-size entries on risk_off days while the CSI 300 medium trend is intact.',
+    usage: 'Off by default. When on, a risk_off day still opens new paper risk only if CSI 300 closes at or above MA60, MA20 is not lower than 5 sessions ago, and the day is not an extreme drop (beyond 2σ).',
+    valueNotes: [
+      'Allocation, symbol cap and total exposure cap are all scaled to 1/4; stops, T+1 and account risk limits still apply.',
+      'The opportunity pool sends only its capped red-light shortlist (MARKET_OPPORTUNITY_RISK_OFF_*) to normal analysis with two-session confirmation.',
+      'Unavailable market data still blocks everything.',
+    ],
+    impact: ['Relaxes the market hard gate on red-light days; turn off to restore full blocking.'],
   },
   'settings.backtest.PAPER_TRADING_INTRADAY_MIN_FACTOR_DOMAINS': {
     title: 'Minimum Market Factors',

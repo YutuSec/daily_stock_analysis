@@ -3954,3 +3954,430 @@ def test_normal_day_discovery_ignores_risk_off_cap(isolated_db):
     detail = repo.get_run_detail(int(result["run_id"]))
     assert [row["status"] for row in detail["candidates"]] == ["selected"]
     assert len(detail["analysis_jobs"]) == 1
+
+
+_GRANTED_TRIAL = {"enabled": True, "granted": True, "allocation_multiplier": 0.25,
+                  "reasons": ["market_context_risk_off", "red_light_trial_medium_trend_intact"]}
+
+
+def test_red_light_trial_state_is_none_when_switch_off(isolated_db):
+    service = MarketOpportunityService(config=_service_config(), db_manager=isolated_db)
+
+    assert service._red_light_trial_state(
+        market="cn", trade_date=date(2026, 9, 7), regime_name="risk_off", current_time=None,
+    ) is None
+
+
+def test_red_light_trial_state_only_evaluates_risk_off(isolated_db):
+    service = MarketOpportunityService(
+        config=_service_config(paper_trading_red_light_trial_enabled=True), db_manager=isolated_db,
+    )
+    service._build_paper_trading_service = MagicMock(side_effect=AssertionError("must not evaluate"))
+
+    for regime in ("normal", "cautious", "unavailable"):
+        assert service._red_light_trial_state(
+            market="cn", trade_date=date(2026, 9, 7), regime_name=regime, current_time=None,
+        ) is None
+
+
+def test_red_light_trial_state_fails_closed_on_evaluation_error(isolated_db):
+    service = MarketOpportunityService(
+        config=_service_config(paper_trading_red_light_trial_enabled=True), db_manager=isolated_db,
+    )
+    service._build_paper_trading_service = MagicMock(side_effect=RuntimeError("db down"))
+
+    with patch(
+        "src.services.market_opportunity_history_service.MarketOpportunityHistoryService.refresh_benchmark",
+        return_value={"status": "skipped"},
+    ):
+        state = service._red_light_trial_state(
+            market="cn", trade_date=date(2026, 9, 7), regime_name="risk_off", current_time=None,
+        )
+
+    assert state["granted"] is False
+    assert state["reason"].startswith("trial_evaluation_failed")
+
+
+def test_granted_red_light_trial_sends_capped_shortlist_to_normal_analysis(isolated_db):
+    day = date(2026, 9, 7)
+    repo = MarketOpportunityRepository(isolated_db)
+    service = _research_service(
+        isolated_db, repo, _ResearchReportWriter(isolated_db),
+        market_opportunity_risk_off_max_candidates=2,
+        market_opportunity_risk_off_min_score=80,
+    )
+    service._red_light_trial_state = MagicMock(return_value=dict(_GRANTED_TRIAL))
+    candidates = [
+        _research_candidate_row(day, "600001", score=95),
+        _research_candidate_row(day, "600002", score=85),
+        _research_candidate_row(day, "600003", score=78),
+    ]
+
+    with patch(_ANALYSIS_MODELS, return_value=["model-a"]):
+        _enter_research_session(service, isolated_db, day, candidates=candidates)
+        result = service.discover_from_latest_market_review(market="cn")
+
+    detail = repo.get_run_detail(int(result["run_id"]))
+    selected = {row["stock_code"] for row in detail["candidates"] if row["status"] == "selected"}
+    assert selected == {"600001", "600002"}
+    assert len(detail["analysis_jobs"]) == 2
+    assert not any(job["job_key"].startswith("market-opportunity-research:") for job in detail["analysis_jobs"])
+    assert detail["provenance"]["analysis_block_reason"] is None
+    assert detail["provenance"]["red_light_trial"]["granted"] is True
+    assert "research" not in detail["provenance"]
+
+
+def test_denied_red_light_trial_keeps_research_only_path(isolated_db):
+    day = date(2026, 9, 7)
+    repo = MarketOpportunityRepository(isolated_db)
+    service = _research_service(isolated_db, repo, _ResearchReportWriter(isolated_db))
+    service._red_light_trial_state = MagicMock(return_value={
+        "enabled": True, "granted": False, "reasons": ["market_context_risk_off", "index_below_ma60"],
+    })
+
+    with patch(_ANALYSIS_MODELS, return_value=["model-a"]):
+        _enter_research_session(service, isolated_db, day, candidates=[_research_candidate_row(day)])
+        result = service.discover_from_latest_market_review(market="cn")
+
+    detail = repo.get_run_detail(int(result["run_id"]))
+    assert all(job["job_key"].startswith("market-opportunity-research:initial:") for job in detail["analysis_jobs"])
+    assert detail["provenance"]["analysis_block_reason"] == "market_regime_risk_off"
+    assert detail["provenance"]["red_light_trial"]["granted"] is False
+
+
+def test_granted_red_light_trial_jobs_are_not_failed_by_regime_gate(isolated_db):
+    day = date(2026, 9, 7)
+    repo = MarketOpportunityRepository(isolated_db)
+    writer = _ResearchReportWriter(isolated_db)
+    service = _research_service(isolated_db, repo, writer)
+    service._red_light_trial_state = MagicMock(return_value=dict(_GRANTED_TRIAL))
+    service._reconcile_report_to_paper_plan = MagicMock(return_value={
+        "status": "completed", "classification": "stock_report_plan_reconciled",
+    })
+
+    with patch(_ANALYSIS_MODELS, return_value=["model-a"]):
+        _enter_research_session(service, isolated_db, day, candidates=[_research_candidate_row(day)])
+        discovery = service.discover_from_latest_market_review(market="cn")
+        outcome = service.process_pending_jobs(
+            owner="trial-test", limit=1, run_id=int(discovery["run_id"]), effective_session=day,
+        )
+
+    job = _only_job(repo, discovery["run_id"])
+    assert outcome["processed"] == 1
+    assert job["status"] == "completed"
+    assert job.get("failure_reason") in (None, "")
+    assert writer.calls[0]["execution_intent"]["execution_intent"] == "paper_candidate"
+    service._reconcile_report_to_paper_plan.assert_called_once()
+
+
+def test_risk_off_followup_run_proceeds_only_with_granted_trial(isolated_db):
+    from src.storage import MARKET_OPPORTUNITY_FOLLOWUP_RUN_KEY_PREFIX
+
+    day = date(2026, 9, 8)
+    repo = MarketOpportunityRepository(isolated_db)
+    service = MarketOpportunityService(config=_service_config(), db_manager=isolated_db, repository=repo)
+    service._current_effective_session = MagicMock(return_value=day)
+    service._recover_submitted_jobs = MagicMock(return_value={"processed": 0, "failed": 0, "uncertain": 0})
+    service.process_pending_jobs = MagicMock(return_value={"status": "ok", "processed": 1})
+    service._observe_gate_status = MagicMock(return_value={"completed": True})
+
+    def make_run(key, provenance):
+        run = repo.create_or_get_run({
+            "run_key": f"{MARKET_OPPORTUNITY_FOLLOWUP_RUN_KEY_PREFIX}{key}", "market": "cn", "trade_date": day,
+            "source_report_id": 1, "market_regime": "risk_off", "mode": "paper", "status": "analyzing",
+            "policy_version": "unit", "config_snapshot": {}, "provenance": provenance, "llm_budget": 1,
+        })
+        return int(run.id)
+
+    with patch(_ANALYSIS_MODELS, return_value=["model-a"]):
+        blocked = service.analyze_run(make_run("a", {"source": "unit"}))
+        allowed = service.analyze_run(make_run("b", {"source": "unit", "red_light_trial": dict(_GRANTED_TRIAL)}))
+
+    assert blocked["status"] == "blocked"
+    assert blocked["reason"] == "market_regime_risk_off"
+    assert allowed.get("reason") != "market_regime_risk_off"
+
+
+def test_followup_deferred_on_risk_off_when_trial_not_granted(isolated_db):
+    """Option C: followup review defers up to 2 sessions when red-light trial is not granted."""
+
+    from src.storage import AnalysisHistory
+
+    origin_date = date(2026, 9, 5)
+    first_due = date(2026, 9, 8)
+    second_due = date(2026, 9, 9)
+    third_due = date(2026, 9, 10)
+
+    with isolated_db.session_scope() as session:
+        market_report = AnalysisHistory(
+            query_id="market-defer", code="MARKET", name="A股大盘",
+            report_type="market_review", model_used="model-a",
+            raw_result='{"success": true}',
+            context_snapshot='{"market_review_region":"cn"}',
+            created_at=datetime(2026, 9, 8, 15, 10),
+        )
+        session.add(market_report)
+        session.flush()
+        market_report_id = int(market_report.id)
+
+    repo = MarketOpportunityRepository(isolated_db)
+    origin_run = repo.create_or_get_run({
+        "run_key": "origin-defer-test", "market": "cn", "trade_date": origin_date,
+        "source_report_id": market_report_id, "market_regime": "normal",
+        "mode": "paper", "status": "completed", "policy_version": "unit",
+        "config_snapshot": {}, "provenance": {"source": "unit"}, "llm_budget": 1,
+    })
+    repo.replace_run_children(
+        run_id=int(origin_run.id), themes=[],
+        candidates=[{
+            "candidate_key": "cn:sh:600001", "market": "cn", "exchange": "sh",
+            "stock_code": "600001", "symbol": "600001.SH", "stock_name": "测试股份",
+            "primary_theme_key": "industry:test",
+            "related_themes": [{"theme_key": "industry:test"}],
+            "status": "selected", "rank": 1, "score": 85,
+            "score_components": {"trend": 20}, "data_quality": {"source": "unit"},
+            "quote_snapshot": {"close": 10}, "as_of": origin_date,
+            "valid_until": first_due, "snapshot_hash": "snap-defer",
+        }],
+        jobs=[{
+            "candidate_key": "cn:sh:600001", "job_key": "defer-origin-job",
+            "model": "model-a", "status": "pending", "max_attempts": 2,
+        }],
+    )
+    detail = repo.get_run_detail(int(origin_run.id))
+    origin_job = detail["analysis_jobs"][0]
+    repo.complete_job(
+        int(origin_job["id"]), status="completed",
+        evidence={
+            "source": "market_opportunity",
+            "followup": {
+                "policy_version": "opportunity-followup-v1",
+                "status": "scheduled",
+                "due_date": first_due.isoformat(),
+                "expires_on": first_due.isoformat(),
+                "origin_job_id": int(origin_job["id"]),
+                "origin_report_id": 999,
+                "origin_candidate_id": int(detail["candidates"][0]["id"]),
+                "origin_run_id": int(origin_run.id),
+                "model": "model-a",
+                "confirmation_current": 1,
+                "confirmation_required": 2,
+                "reason": "awaiting_entry_confirmation",
+            },
+        },
+    )
+
+    not_granted = {"enabled": True, "granted": False, "reason": "index_below_ma60"}
+    regime_risk_off = SimpleNamespace(id=1, regime="risk_off", policy_version="unit")
+
+    service = MarketOpportunityService(
+        config=_service_config(paper_trading_red_light_trial_enabled=True),
+        db_manager=isolated_db, repository=repo,
+    )
+    report = service._get_market_review(market_report_id)
+    service._latest_market_review = MagicMock(return_value=report)
+    service._postmarket_report_gate = MagicMock(return_value={"ok": True})
+
+    # Day 1 (first_due): risk_off, trial not granted -> deferred
+    service._extract_market_payload = MagicMock(return_value={"date": first_due.isoformat()})
+    service._latest_regime = MagicMock(return_value=regime_risk_off)
+    service._red_light_trial_state = MagicMock(return_value=dict(not_granted))
+    result1 = service._materialize_due_followup_runs(market="cn", current_time=datetime(2026, 9, 8, 15, 20))
+    assert result1["status"] == "deferred"
+    assert result1["deferred"] == 1
+    assert len(result1["runs"]) == 0
+
+    # Verify obligation was patched
+    refreshed = repo.get_job(int(origin_job["id"]))
+    evidence = refreshed.get("evidence") if isinstance(refreshed, dict) else {}
+    obligation = evidence.get("followup", {})
+    assert obligation["due_date"] == second_due.isoformat()
+    assert obligation["deferral_count"] == 1
+    assert obligation["status"] == "scheduled"
+
+    # Day 2 (second_due): still risk_off, trial not granted -> deferred again
+    service._extract_market_payload = MagicMock(return_value={"date": second_due.isoformat()})
+    result2 = service._materialize_due_followup_runs(market="cn", current_time=datetime(2026, 9, 9, 15, 20))
+    assert result2["status"] == "deferred"
+    assert result2["deferred"] == 1
+
+    refreshed2 = repo.get_job(int(origin_job["id"]))
+    evidence2 = refreshed2.get("evidence") if isinstance(refreshed2, dict) else {}
+    obligation2 = evidence2.get("followup", {})
+    assert obligation2["due_date"] == third_due.isoformat()
+    assert obligation2["deferral_count"] == 2
+
+    # Day 3: deferrals exhausted -> falls back to the old path (run spawned, then blocked at consume)
+    service._extract_market_payload = MagicMock(return_value={"date": third_due.isoformat()})
+    result3 = service._materialize_due_followup_runs(market="cn", current_time=datetime(2026, 9, 10, 15, 20))
+    assert result3["deferred"] == 0
+    assert len(result3["runs"]) == 1
+    spawned = repo.get_run_detail(result3["runs"][0]["run_id"])
+    assert spawned["market_regime"] == "risk_off"
+    assert spawned["provenance"]["red_light_trial"]["granted"] is False
+
+
+def test_followup_not_deferred_when_trial_granted(isolated_db):
+    """Followup proceeds normally when red-light trial is granted — no deferral."""
+
+    from src.storage import AnalysisHistory
+
+    origin_date = date(2026, 9, 5)
+    due = date(2026, 9, 8)
+
+    with isolated_db.session_scope() as session:
+        market_report = AnalysisHistory(
+            query_id="market-nodefer", code="MARKET", name="A股大盘",
+            report_type="market_review", model_used="model-a",
+            raw_result='{"success": true}',
+            context_snapshot='{"market_review_region":"cn"}',
+            created_at=datetime(2026, 9, 8, 15, 10),
+        )
+        session.add(market_report)
+        session.flush()
+        market_report_id = int(market_report.id)
+
+    repo = MarketOpportunityRepository(isolated_db)
+    origin_run = repo.create_or_get_run({
+        "run_key": "origin-nodefer", "market": "cn", "trade_date": origin_date,
+        "source_report_id": market_report_id, "market_regime": "normal",
+        "mode": "paper", "status": "completed", "policy_version": "unit",
+        "config_snapshot": {}, "provenance": {"source": "unit"}, "llm_budget": 1,
+    })
+    repo.replace_run_children(
+        run_id=int(origin_run.id), themes=[],
+        candidates=[{
+            "candidate_key": "cn:sh:600002", "market": "cn", "exchange": "sh",
+            "stock_code": "600002", "symbol": "600002.SH", "stock_name": "试单股份",
+            "primary_theme_key": "industry:test",
+            "related_themes": [{"theme_key": "industry:test"}],
+            "status": "selected", "rank": 1, "score": 85,
+            "score_components": {"trend": 20}, "data_quality": {"source": "unit"},
+            "quote_snapshot": {"close": 10}, "as_of": origin_date,
+            "valid_until": due, "snapshot_hash": "snap-nodefer",
+        }],
+        jobs=[{
+            "candidate_key": "cn:sh:600002", "job_key": "nodefer-origin-job",
+            "model": "model-a", "status": "pending", "max_attempts": 2,
+        }],
+    )
+    detail = repo.get_run_detail(int(origin_run.id))
+    origin_job = detail["analysis_jobs"][0]
+    repo.complete_job(
+        int(origin_job["id"]), status="completed",
+        evidence={
+            "source": "market_opportunity",
+            "followup": {
+                "policy_version": "opportunity-followup-v1",
+                "status": "scheduled",
+                "due_date": due.isoformat(),
+                "expires_on": due.isoformat(),
+                "origin_job_id": int(origin_job["id"]),
+                "origin_report_id": 999,
+                "origin_candidate_id": int(detail["candidates"][0]["id"]),
+                "origin_run_id": int(origin_run.id),
+                "model": "model-a",
+                "confirmation_current": 1,
+                "confirmation_required": 2,
+                "reason": "awaiting_entry_confirmation",
+            },
+        },
+    )
+
+    regime_risk_off = SimpleNamespace(id=1, regime="risk_off", policy_version="unit")
+    service = MarketOpportunityService(
+        config=_service_config(paper_trading_red_light_trial_enabled=True),
+        db_manager=isolated_db, repository=repo,
+    )
+    report = service._get_market_review(market_report_id)
+    service._latest_market_review = MagicMock(return_value=report)
+    service._extract_market_payload = MagicMock(return_value={"date": due.isoformat()})
+    service._postmarket_report_gate = MagicMock(return_value={"ok": True})
+    service._latest_regime = MagicMock(return_value=regime_risk_off)
+    service._red_light_trial_state = MagicMock(return_value=dict(_GRANTED_TRIAL))
+
+    result = service._materialize_due_followup_runs(market="cn", current_time=datetime(2026, 9, 8, 15, 20))
+    assert result["deferred"] == 0
+    assert len(result["runs"]) == 1
+
+
+def test_followup_not_deferred_on_normal_regime(isolated_db):
+    """Followup proceeds without deferral logic on normal/cautious regime days."""
+
+    from src.storage import AnalysisHistory
+
+    origin_date = date(2026, 9, 5)
+    due = date(2026, 9, 8)
+
+    with isolated_db.session_scope() as session:
+        market_report = AnalysisHistory(
+            query_id="market-normal", code="MARKET", name="A股大盘",
+            report_type="market_review", model_used="model-a",
+            raw_result='{"success": true}',
+            context_snapshot='{"market_review_region":"cn"}',
+            created_at=datetime(2026, 9, 8, 15, 10),
+        )
+        session.add(market_report)
+        session.flush()
+        market_report_id = int(market_report.id)
+
+    repo = MarketOpportunityRepository(isolated_db)
+    origin_run = repo.create_or_get_run({
+        "run_key": "origin-normal", "market": "cn", "trade_date": origin_date,
+        "source_report_id": market_report_id, "market_regime": "normal",
+        "mode": "paper", "status": "completed", "policy_version": "unit",
+        "config_snapshot": {}, "provenance": {"source": "unit"}, "llm_budget": 1,
+    })
+    repo.replace_run_children(
+        run_id=int(origin_run.id), themes=[],
+        candidates=[{
+            "candidate_key": "cn:sh:600003", "market": "cn", "exchange": "sh",
+            "stock_code": "600003", "symbol": "600003.SH", "stock_name": "正常股份",
+            "primary_theme_key": "industry:test",
+            "related_themes": [{"theme_key": "industry:test"}],
+            "status": "selected", "rank": 1, "score": 85,
+            "score_components": {"trend": 20}, "data_quality": {"source": "unit"},
+            "quote_snapshot": {"close": 10}, "as_of": origin_date,
+            "valid_until": due, "snapshot_hash": "snap-normal",
+        }],
+        jobs=[{
+            "candidate_key": "cn:sh:600003", "job_key": "normal-origin-job",
+            "model": "model-a", "status": "pending", "max_attempts": 2,
+        }],
+    )
+    detail = repo.get_run_detail(int(origin_run.id))
+    origin_job = detail["analysis_jobs"][0]
+    repo.complete_job(
+        int(origin_job["id"]), status="completed",
+        evidence={
+            "source": "market_opportunity",
+            "followup": {
+                "policy_version": "opportunity-followup-v1",
+                "status": "scheduled",
+                "due_date": due.isoformat(),
+                "expires_on": due.isoformat(),
+                "origin_job_id": int(origin_job["id"]),
+                "origin_report_id": 999,
+                "origin_candidate_id": int(detail["candidates"][0]["id"]),
+                "origin_run_id": int(origin_run.id),
+                "model": "model-a",
+                "confirmation_current": 1,
+                "confirmation_required": 2,
+                "reason": "awaiting_entry_confirmation",
+            },
+        },
+    )
+
+    regime_normal = SimpleNamespace(id=1, regime="normal", policy_version="unit")
+    service = MarketOpportunityService(
+        config=_service_config(), db_manager=isolated_db, repository=repo,
+    )
+    report = service._get_market_review(market_report_id)
+    service._latest_market_review = MagicMock(return_value=report)
+    service._extract_market_payload = MagicMock(return_value={"date": due.isoformat()})
+    service._postmarket_report_gate = MagicMock(return_value={"ok": True})
+    service._latest_regime = MagicMock(return_value=regime_normal)
+
+    result = service._materialize_due_followup_runs(market="cn", current_time=datetime(2026, 9, 8, 15, 20))
+    assert result["deferred"] == 0
+    assert len(result["runs"]) == 1

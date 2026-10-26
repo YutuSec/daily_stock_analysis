@@ -238,3 +238,112 @@ class _AccountView:
         self.max_total_exposure_pct = max_total_exposure_pct
         self.max_position_pct = 100.0
         self.exposure = 0.0
+
+
+def _primary(**overrides):
+    return PaperTradingService(
+        market_context_risk_control_enabled=True,
+        max_symbol_exposure_pct=20.0,
+        max_total_exposure_pct=80.0,
+        **overrides,
+    )
+
+
+def test_primary_red_light_trial_grants_quarter_when_trend_intact(isolated_db):
+    _seed_index(isolated_db, _alternating(62))
+    _seed_regime(isolated_db, "risk_off")
+
+    decision = _decide(isolated_db, _primary(red_light_trial_enabled=True))
+
+    assert decision["policy"] == "primary_red_light_trial"
+    assert decision["arm"] is None
+    assert decision["block_new_risk"] is False
+    assert decision["exception"] == "red_light_trial"
+    assert decision["allocation_multiplier"] == pytest.approx(0.25)
+    assert decision["symbol_cap_factor"] == pytest.approx(0.25)
+    assert decision["total_cap_factor"] == pytest.approx(0.25)
+    assert "red_light_trial_medium_trend_intact" in decision["reasons"]
+
+
+def test_primary_red_light_trial_stays_blocked_when_trend_broken(isolated_db):
+    closes = _alternating(62)
+    closes[-1] = 90.0
+    _seed_index(isolated_db, closes)
+    _seed_regime(isolated_db, "risk_off")
+
+    decision = _decide(isolated_db, _primary(red_light_trial_enabled=True))
+
+    assert decision["policy"] == "primary"
+    assert decision["block_new_risk"] is True
+    assert decision["allocation_multiplier"] == pytest.approx(0.0)
+    assert decision["reasons"][0] == "market_context_risk_off"
+    assert "index_below_ma60" in decision["reasons"]
+
+
+def test_primary_red_light_trial_fails_closed_without_index_history(isolated_db):
+    _seed_regime(isolated_db, "risk_off")
+
+    decision = _decide(isolated_db, _primary(red_light_trial_enabled=True))
+
+    assert decision["block_new_risk"] is True
+    assert decision["exception"] is None
+
+
+@pytest.mark.parametrize("regime,multiplier", [("normal", 1.0), ("cautious", 0.5)])
+def test_primary_red_light_trial_leaves_green_and_yellow_untouched(isolated_db, regime, multiplier):
+    _seed_index(isolated_db, _alternating(62))
+    _seed_regime(isolated_db, regime)
+
+    decision = _decide(isolated_db, _primary(red_light_trial_enabled=True))
+
+    assert decision["policy"] == "primary"
+    assert decision["block_new_risk"] is False
+    assert decision["allocation_multiplier"] == pytest.approx(multiplier)
+    assert decision["symbol_cap_factor"] == pytest.approx(1.0)
+
+
+def test_primary_red_light_trial_does_not_relax_stale_regime(isolated_db):
+    _seed_index(isolated_db, _alternating(62))
+    _seed_regime(isolated_db, "risk_off", session_date=date(2026, 9, 18))
+
+    decision = _decide(isolated_db, _primary(red_light_trial_enabled=True))
+
+    assert decision["block_new_risk"] is True
+
+
+def test_status_reports_granted_red_light_trial(isolated_db):
+    _seed_index(isolated_db, _alternating(62))
+    _seed_regime(isolated_db, "risk_off")
+
+    granted = _primary(red_light_trial_enabled=True).market_context_risk_status(market="cn", current_time=NOON_UTC)
+    disabled = _primary().market_context_risk_status(market="cn", current_time=NOON_UTC)
+
+    assert granted["regime"] == "risk_off"
+    assert granted["entry_allowed"] is True
+    assert granted["allocation_multiplier"] == pytest.approx(0.25)
+    assert granted["red_light_trial"]["granted"] is True
+    assert disabled["entry_allowed"] is False
+    assert disabled["red_light_trial"] == {"enabled": False, "granted": False}
+
+
+def test_primary_red_light_trial_fails_closed_when_index_lags_regime_session(isolated_db):
+    # Index window ends one session before the red-light session: trend is stale.
+    sessions = _csi300_sessions(63)[:-1]
+    closes = _alternating(62)
+    with isolated_db.session_scope() as session:
+        for day, close in zip(sessions, closes):
+            session.add(StockDaily(
+                code=BENCHMARK, date=day, open=close, high=close + 1.0, low=close - 1.0,
+                close=close, volume=1000.0, data_source="opp-engine-test",
+            ))
+    _seed_regime(isolated_db, "risk_off")
+    service = _primary(red_light_trial_enabled=True)
+
+    decision = _decide(isolated_db, service)
+    status = service.market_context_risk_status(market="cn", current_time=NOON_UTC)
+
+    assert decision["block_new_risk"] is True
+    assert decision["exception"] is None
+    assert "index_bar_not_as_of" in decision["reasons"]
+    assert status["entry_allowed"] is False
+    assert status["red_light_trial"]["granted"] is False

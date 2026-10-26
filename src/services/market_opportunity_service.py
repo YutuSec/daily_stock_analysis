@@ -37,6 +37,8 @@ from src.services.market_opportunity_followup_service import (
     build_followup_obligation,
     build_research_review_obligation,
     build_selection_context,
+    can_defer_followup,
+    defer_followup_obligation,
     followup_state_for_session,
 )
 from src.services.runtime_settings_service import RuntimeSettingsService
@@ -371,6 +373,12 @@ class MarketOpportunityService:
                 "origin_candidate_id": int(origin_candidate.id),
                 "origin_snapshot_hash": origin_candidate.snapshot_hash,
                 "as_of": effective_session.isoformat(),
+                "deferral_count": int(obligation.get("deferral_count") or 0),
+                "deferred_sessions": [
+                    str(item.get("deferred_from"))
+                    for item in (obligation.get("deferral_history") or [])
+                    if isinstance(item, Mapping) and item.get("deferred_from")
+                ],
             },
             "snapshot_hash": self._stable_hash({
                 "origin": origin_candidate.snapshot_hash,
@@ -494,6 +502,47 @@ class MarketOpportunityService:
             page += 1
 
         regime = self._latest_regime(market=market, trade_date=effective_session)
+        # 主账户两日确认在红灯日只有试单放行时才继续；研究复核始终只做研究。
+        followup_trial = (
+            self._red_light_trial_state(
+                market=market,
+                trade_date=effective_session,
+                regime_name=str(getattr(regime, "regime", None) or "unavailable"),
+                current_time=current_time,
+            )
+            if evidence_key == "followup" and due_jobs
+            else None
+        )
+        # C 方案：红灯日试单未放行时，复核顺延到下一个交易日，最多 MAX_FOLLOWUP_DEFERRALS 次。
+        deferred = 0
+        if (
+            evidence_key == "followup"
+            and due_jobs
+            and followup_trial is not None
+            and not followup_trial.get("granted")
+        ):
+            remaining_jobs: List[Dict[str, Any]] = []
+            next_session = self._next_trading_day(market, effective_session)
+            for job_row in due_jobs:
+                obligation = dict(job_row.get("evidence", {}).get(evidence_key) or {})
+                if can_defer_followup(obligation):
+                    patched = defer_followup_obligation(
+                        obligation,
+                        next_session=next_session,
+                        reason="risk_off_trial_not_granted",
+                    )
+                    self.repo.patch_job_evidence(int(job_row["id"]), {evidence_key: patched})
+                    deferred += 1
+                    logger.info(
+                        "复核顺延: job=%s 从 %s 延至 %s (第%d次)",
+                        job_row["id"],
+                        obligation.get("due_date"),
+                        next_session.isoformat(),
+                        patched["deferral_count"],
+                    )
+                else:
+                    remaining_jobs.append(job_row)
+            due_jobs = remaining_jobs
         created_runs: List[Dict[str, Any]] = []
         for origin_job in due_jobs:
             origin_candidate = self.repo.get_candidate(int(origin_job["candidate_id"]))
@@ -523,7 +572,11 @@ class MarketOpportunityService:
                 "status": "analyzing",
                 "policy_version": OPPORTUNITY_POLICY_VERSION,
                 "config_snapshot": self._config_snapshot(policy),
-                "provenance": spec["provenance"],
+                "provenance": (
+                    {**spec["provenance"], "red_light_trial": followup_trial}
+                    if followup_trial is not None
+                    else spec["provenance"]
+                ),
                 "llm_budget": 1,
                 "started_at": utc_naive_now(),
             })
@@ -602,10 +655,11 @@ class MarketOpportunityService:
                 "origin_job_id": int(origin_job["id"]),
             })
         return {
-            "status": "ready" if created_runs else "none_due",
+            "status": "ready" if created_runs else ("deferred" if deferred else "none_due"),
             "trade_date": effective_session.isoformat(),
             "runs": created_runs,
             "expired": expired,
+            "deferred": deferred,
         }
 
     def _close_expired_followup(
@@ -916,13 +970,26 @@ class MarketOpportunityService:
         observation_health = self._observation_health(observation, theme_rows, candidate_rows)
         candidate_rows = self._rank_and_cap_candidates(candidate_rows, policy=policy, regime=regime_name)
         selected_candidate_count = sum(1 for item in candidate_rows if item.get("status") == "selected")
+        red_light_trial = (
+            self._red_light_trial_state(
+                market=market,
+                trade_date=trade_date,
+                regime_name=regime_name,
+                current_time=current_time,
+            )
+            if policy.mode == "paper" and observe_gate.get("completed")
+            else None
+        )
+        trial_granted = bool(red_light_trial and red_light_trial.get("granted"))
         analysis_allowed = (
             policy.mode == "paper" and observe_gate.get("completed")
-            and regime_name not in {"risk_off", "unavailable"}
+            and (regime_name not in {"risk_off", "unavailable"} or trial_granted)
         )
         # 红灯本身不阻止研究：同样要求 paper 与工程门槛；数据不可用（unavailable）仍然阻止。
+        # 红灯试单放行时改走正常候选分析（仍按红灯限量），不再只做研究。
         research_allowed = bool(
             policy.mode == "paper" and observe_gate.get("completed") and regime_name == "risk_off"
+            and not trial_granted
         )
         if regime_name == "risk_off":
             # 红灯日收紧研究入选数量与分数门槛；落选者保留为观察。
@@ -991,13 +1058,16 @@ class MarketOpportunityService:
             "replay_source_run_ids": sorted(set(replay_source_runs)),
             "observation_candidate_count": sum(item.get("status") in {"selected", "observing"} for item in candidate_rows),
             "analysis_block_reason": (
-                f"market_regime_{regime_name}" if regime_name in {"risk_off", "unavailable"}
+                None if trial_granted
+                else f"market_regime_{regime_name}" if regime_name in {"risk_off", "unavailable"}
                 else "observe_gate_incomplete" if policy.mode == "paper" and not observe_gate.get("completed")
                 else None
             ),
         }
         if research is not None:
             provenance["research"] = research
+        if red_light_trial is not None:
+            provenance["red_light_trial"] = red_light_trial
         self.repo.update_run(
             int(run.id),
             status=status,
@@ -1084,10 +1154,12 @@ class MarketOpportunityService:
             }
         run_key = str(detail.get("run_key") or "")
         is_research_review = run_key.startswith(MARKET_OPPORTUNITY_RESEARCH_REVIEW_RUN_KEY_PREFIX)
-        # 红灯只把新发现的工作改为研究；数据不可用仍阻止，主账户确认在红灯下仍冻结。
+        trial_granted = self._run_red_light_trial_granted(detail)
+        # 红灯只把新发现的工作改为研究；数据不可用仍阻止，主账户确认在红灯下仍冻结（红灯试单放行除外）。
         if detail.get("market_regime") == "unavailable" or (
             detail.get("market_regime") == "risk_off"
             and run_key.startswith(MARKET_OPPORTUNITY_FOLLOWUP_RUN_KEY_PREFIX)
+            and not trial_granted
         ):
             reason = f"market_regime_{detail['market_regime']}"
             self.repo.update_run(
@@ -1100,7 +1172,7 @@ class MarketOpportunityService:
                 "status": "blocked", "reason": reason,
                 "processed": 0, "created_jobs": 0,
             }
-        research_only = is_research_review or detail.get("market_regime") == "risk_off"
+        research_only = is_research_review or (detail.get("market_regime") == "risk_off" and not trial_granted)
         observe_gate = self._observe_gate_status(
             market=market,
             as_of=trade_date,
@@ -1289,6 +1361,8 @@ class MarketOpportunityService:
                     job_run.get("market_regime") == "unavailable"
                     and job_evidence.get("source") == "opportunity_confirmation_followup"
                 ):
+                    pass
+                elif job_run.get("market_regime") == "risk_off" and self._run_red_light_trial_granted(job_run):
                     pass
                 else:
                     self.repo.complete_job(int(job.id), status="failed", failure_reason=f"market_regime_{job_run['market_regime']}")
@@ -3544,6 +3618,58 @@ class MarketOpportunityService:
             "max_candidates": remaining // model_count if block_reason is None and model_count > 0 else 0,
             "block_reason": block_reason,
         }
+
+    def _red_light_trial_state(
+        self,
+        *,
+        market: str,
+        trade_date: Optional[date],
+        regime_name: str,
+        current_time: Optional[datetime],
+    ) -> Optional[Dict[str, Any]]:
+        """红灯试单是否放行：只在开关开启且当日为 risk_off 时评估，任何异常 fail-closed。
+
+        判定复用模拟交易执行层同一套 B1 规则（沪深 300 中期趋势完好），保证机会池
+        送正常分析的候选与执行层是否允许开仓口径一致。
+        """
+
+        if regime_name != "risk_off" or not getattr(self.config, "paper_trading_red_light_trial_enabled", False):
+            return None
+        if not getattr(self.config, "paper_trading_enabled", False):
+            return {"enabled": True, "granted": False, "reason": "paper_trading_disabled"}
+        benchmark_refresh: Dict[str, Any] = {"status": "skipped"}
+        if trade_date is not None:
+            try:
+                from src.services.market_opportunity_history_service import MarketOpportunityHistoryService
+
+                benchmark_refresh = MarketOpportunityHistoryService(
+                    db_manager=self.db, fetcher_manager=self.fetcher_manager,
+                ).refresh_benchmark(market=market, trade_date=trade_date)
+            except Exception as exc:
+                logger.warning("红灯试单沪深300补数失败，按已有数据判定: %s", exc)
+                benchmark_refresh = {"status": "failed", "reason": type(exc).__name__}
+        try:
+            status = self._build_paper_trading_service().market_context_risk_status(
+                market=market,
+                current_time=current_time,
+            )
+        except Exception as exc:
+            logger.warning("红灯试单判定失败，已 fail-closed: %s", exc, exc_info=True)
+            return {"enabled": True, "granted": False, "reason": f"trial_evaluation_failed:{type(exc).__name__}"}
+        trial = status.get("red_light_trial") if isinstance(status, Mapping) else None
+        trial = dict(trial) if isinstance(trial, Mapping) else {"enabled": True, "granted": False}
+        trial["granted"] = trial.get("granted") is True
+        trial["benchmark_refresh"] = {
+            "status": benchmark_refresh.get("status"),
+            "index": (benchmark_refresh.get("index") or {}).get("status") if isinstance(benchmark_refresh.get("index"), Mapping) else None,
+        }
+        return trial
+
+    @staticmethod
+    def _run_red_light_trial_granted(run: Optional[Mapping[str, Any]]) -> bool:
+        provenance = (run or {}).get("provenance") if isinstance(run, Mapping) else None
+        trial = provenance.get("red_light_trial") if isinstance(provenance, Mapping) else None
+        return bool(isinstance(trial, Mapping) and trial.get("granted") is True)
 
     @staticmethod
     def _risk_off_research_shortlist(

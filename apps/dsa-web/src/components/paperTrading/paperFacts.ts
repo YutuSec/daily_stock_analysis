@@ -18,7 +18,11 @@ export const marketGateFacts = (risk: Record<string, unknown>): {
 } => {
   const controlEnabled = risk.controlEnabled === true || risk.marketContextRiskControlEnabled === true;
   const regime = String(risk.regime || 'unavailable');
-  const entryAllowed = risk.entryAllowed !== false && risk.blockNewRisk !== true && regime !== 'risk_off' && regime !== 'unavailable';
+  const trial = (risk.redLightTrial && typeof risk.redLightTrial === 'object') ? risk.redLightTrial as Record<string, unknown> : {};
+  // 红灯日只有后端明确放行红灯试单时才算允许开仓，其余情况保持保守。
+  const redLightGranted = regime === 'risk_off' && trial.granted === true;
+  const entryAllowed = risk.entryAllowed !== false && risk.blockNewRisk !== true
+    && (regime !== 'risk_off' || redLightGranted) && regime !== 'unavailable';
   return {
     controlEnabled,
     enabled: risk.enabled === true,

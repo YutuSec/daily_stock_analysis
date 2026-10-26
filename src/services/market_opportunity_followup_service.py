@@ -11,6 +11,7 @@ from typing import Any, Dict, Mapping, Optional
 FOLLOWUP_POLICY_VERSION = "opportunity-followup-v1"
 SELECTION_CONTEXT_VERSION = "opportunity-selection-context-v1"
 RESEARCH_REVIEW_POLICY_VERSION = "opportunity-research-review-v1"
+MAX_FOLLOWUP_DEFERRALS = 2
 
 
 def _coerce_date(value: Any) -> Optional[date]:
@@ -130,6 +131,38 @@ def followup_state_for_session(
     if effective_session < due_date:
         return "scheduled"
     return "due"
+
+
+def can_defer_followup(obligation: Mapping[str, Any]) -> bool:
+    """Whether the obligation has remaining deferrals."""
+
+    return int(obligation.get("deferral_count") or 0) < MAX_FOLLOWUP_DEFERRALS
+
+
+def defer_followup_obligation(
+    obligation: Mapping[str, Any],
+    *,
+    next_session: date,
+    reason: str,
+) -> Dict[str, Any]:
+    """Bump due_date/expires_on to next_session and record the deferral."""
+
+    count = int(obligation.get("deferral_count") or 0) + 1
+    history = list(obligation.get("deferral_history") or [])
+    history.append({
+        "deferred_from": str(obligation.get("due_date") or ""),
+        "deferred_to": next_session.isoformat(),
+        "reason": reason,
+        "seq": count,
+    })
+    return {
+        **obligation,
+        "due_date": next_session.isoformat(),
+        "expires_on": next_session.isoformat(),
+        "deferral_count": count,
+        "deferral_history": history,
+        "status": "scheduled",
+    }
 
 
 def build_selection_context(*, candidate: Any, job: Any) -> Dict[str, Any]:

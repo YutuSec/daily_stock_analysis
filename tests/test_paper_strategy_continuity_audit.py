@@ -227,3 +227,84 @@ def test_old_candidate_does_not_count_toward_fresh_confirmation(ledger):
     latest = adjudicate(ledger, service, date(2026, 9, 7))
     assert first["confirmation_count"] == latest["confirmation_count"] == 1
     assert not latest["plan_authorized"]
+
+
+def _followup_snapshot(deferred_sessions, *, followup=True, source="market_opportunity"):
+    return json.dumps({"enhanced_context": {"selection_context": {
+        "source": source,
+        "data_quality": {"followup_reanalysis": followup, "deferred_sessions": list(deferred_sessions)},
+    }}})
+
+
+def _seed_regime(db, day, regime):
+    from src.storage import DailyMarketRegime
+    with db.session_scope() as session:
+        session.add(DailyMarketRegime(
+            regime_key=f"cn:{day.isoformat()}:{regime}", region="cn", session_date=day, regime=regime,
+            allocation_multiplier=0.0, entry_allowed=regime != "risk_off", provenance_json="{}",
+        ))
+
+
+def adjudicate_followup(db, service, day, snapshot):
+    rid, sid = report_signal(db, day)
+    with db.session_scope() as session:
+        session.get(AnalysisHistory, rid).context_snapshot = snapshot
+    with db.get_session() as session, patch(
+        "src.services.paper_trading_service.utc_naive_now",
+        return_value=datetime.combine(day, datetime.min.time()).replace(hour=8),
+    ):
+        report, signal = session.get(AnalysisHistory, rid), session.get(DecisionSignalRecord, sid)
+        return service._evaluate_strategy_thesis_transition(
+            report=report, signal=signal, source_model="audit-model", market="cn",
+            stock_code="002714", stock_name="测试", trading_style="position", raw_action="buy",
+            raw_report={}, entry_low=100, entry_high=101, stop_loss=95, target_price=120,
+            initial_executable=True, invalid_reasons=[], report_created_at=report.created_at,
+        )
+
+
+def test_red_light_deferred_session_does_not_break_two_session_confirmation(ledger):
+    service = PaperTradingService(repo=PaperTradingRepository(ledger))
+    _seed_regime(ledger, date(2026, 9, 8), "risk_off")
+    first = adjudicate(ledger, service, date(2026, 9, 7))
+    assert first["confirmation_count"] == 1
+    second = adjudicate_followup(ledger, service, date(2026, 9, 9), _followup_snapshot(["2026-09-08"]))
+    assert second["plan_authorized"] and second["confirmation_count"] == 2
+    assert second["evidence"]["red_light_deferred_bridge_sessions"] == ["2026-09-08"]
+
+
+def test_two_red_light_deferrals_still_bridge(ledger):
+    service = PaperTradingService(repo=PaperTradingRepository(ledger))
+    for day in (date(2026, 9, 8), date(2026, 9, 9)):
+        _seed_regime(ledger, day, "risk_off")
+    adjudicate(ledger, service, date(2026, 9, 7))
+    result = adjudicate_followup(
+        ledger, service, date(2026, 9, 10), _followup_snapshot(["2026-09-08", "2026-09-09"]),
+    )
+    assert result["plan_authorized"] and result["confirmation_count"] == 2
+
+
+@pytest.mark.parametrize("case", ["not_risk_off", "not_listed", "manual_report", "not_followup", "too_long"])
+def test_gap_without_verified_red_light_deferral_still_resets(ledger, case):
+    service = PaperTradingService(repo=PaperTradingRepository(ledger))
+    gap = [date(2026, 9, 8), date(2026, 9, 9), date(2026, 9, 10)] if case == "too_long" else [date(2026, 9, 8)]
+    for day in gap:
+        _seed_regime(ledger, day, "normal" if case == "not_risk_off" else "risk_off")
+    listed = [] if case == "not_listed" else [day.isoformat() for day in gap]
+    snapshot = {
+        "manual_report": _followup_snapshot(listed, source="analysis"),
+        "not_followup": _followup_snapshot(listed, followup=False),
+    }.get(case, _followup_snapshot(listed))
+    adjudicate(ledger, service, date(2026, 9, 7))
+    review_day = date(2026, 9, 11) if case == "too_long" else date(2026, 9, 9)
+    result = adjudicate_followup(ledger, service, review_day, snapshot)
+    assert not result["plan_authorized"] and result["confirmation_count"] == 1
+    assert result["evidence"]["red_light_deferred_bridge_sessions"] == []
+
+
+def test_watch_between_buys_still_breaks_confirmation_even_with_deferral_record(ledger):
+    service = PaperTradingService(repo=PaperTradingRepository(ledger))
+    _seed_regime(ledger, date(2026, 9, 8), "risk_off")
+    adjudicate(ledger, service, date(2026, 9, 7))
+    adjudicate(ledger, service, date(2026, 9, 8), action="watch")
+    result = adjudicate_followup(ledger, service, date(2026, 9, 9), _followup_snapshot(["2026-09-08"]))
+    assert not result["plan_authorized"]

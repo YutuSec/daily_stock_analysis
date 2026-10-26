@@ -580,3 +580,27 @@ def test_missing_twenty_day_evidence_is_not_a_negative_or_infinite_signal(invali
     assert missing['trend_20d'] is None and 20 in missing['missing_windows']
     assert negative['trend_20d'] == -8 and 20 not in negative['missing_windows']
     assert BoardObservationService._discovery_score(theme, {**base, 'return_20d': invalid}) > BoardObservationService._discovery_score(theme, {**base, 'return_20d': -8.0})
+
+
+def test_collect_records_real_source_error_when_provider_fails(isolated_db, monkeypatch):
+    trade_date = date(2026, 9, 14)
+    _patch_calendar(monkeypatch, now=datetime(2026, 9, 14, 20, 25, tzinfo=ZoneInfo("Asia/Shanghai")))
+    failed_payload = {
+        "status": "failed",
+        "market": "cn",
+        "source": "csrc_tencent",
+        "taxonomy": "csrc_industry",
+        "themes": [],
+        "coverage": {"status": "failed", "reason": "RuntimeError:classification_login_failed"},
+    }
+    service = BoardObservationService(db_manager=isolated_db, fetcher_manager=_FakeFetcherManager([failed_payload]))
+
+    result = service.collect("cn", trade_date)
+
+    assert result["status"] == "failed"
+    assert result["reason"] == "board_source_failed:RuntimeError:classification_login_failed"
+    with isolated_db.session_scope() as session:
+        row = session.query(BoardObservation).one()
+        assert row.status == "failed"
+        assert row.reason.startswith("board_source_failed:")
+        assert row.themes_json == "[]"

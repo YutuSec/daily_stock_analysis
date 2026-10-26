@@ -39,8 +39,11 @@ logger = logging.getLogger(__name__)
 _CSRC_CODE_RE = re.compile(r"^([A-Z]\d{2})(.+)$")
 _TENCENT_RECORD_RE = re.compile(r'v_([a-z]{2}\d{6})="([^"]*)";')
 _MAX_CLASSIFIED_ROWS = 10000
-_MAX_BUILD_SECONDS = 120.0
-_CLASSIFICATION_TIMEOUT_SECONDS = 60.0
+# The full CSRC classification query takes ~36-47s in live probes and has
+# exceeded 60s on slow evenings; the build budget covers classification plus
+# the Tencent quote batches that follow it.
+_MAX_BUILD_SECONDS = 180.0
+_CLASSIFICATION_TIMEOUT_SECONDS = 120.0
 _QUOTE_BATCH_SIZE = 100
 _QUOTE_BATCH_PACING_SECONDS = 0.2
 _QUOTE_CONNECT_TIMEOUT_SECONDS = 3.0

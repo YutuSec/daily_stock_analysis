@@ -1166,6 +1166,7 @@ class Config:
     paper_trading_plan_compensation_lookback_days: int = 30
     paper_trading_market_context_risk_control_enabled: bool = True
     paper_trading_market_context_lookback_days: int = 3
+    paper_trading_red_light_trial_enabled: bool = False
     paper_trading_intraday_enabled: bool = False
     paper_trading_intraday_interval_minutes: int = 5
     paper_trading_intraday_min_factor_domains: int = 2
@@ -2291,6 +2292,14 @@ class Config:
                 3,
                 field_name='PAPER_TRADING_MARKET_CONTEXT_LOOKBACK_DAYS',
                 minimum=1,
+            ),
+            paper_trading_red_light_trial_enabled=parse_env_bool(
+                cls._resolve_env_value(
+                    'PAPER_TRADING_RED_LIGHT_TRIAL_ENABLED',
+                    default='false',
+                    prefer_env_file=True,
+                ),
+                False,
             ),
             paper_trading_intraday_enabled=cls._resolve_env_value(
                 'PAPER_TRADING_INTRADAY_ENABLED',

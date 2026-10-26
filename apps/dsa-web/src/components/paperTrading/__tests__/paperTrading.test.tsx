@@ -6,7 +6,23 @@ import { PaperAccountOverview, type CurrencyTotals } from '../PaperAccountOvervi
 import { PaperLotsTable } from '../PaperLotsTable';
 import { PaperNoTradeFacts } from '../PaperNoTradeFacts';
 import { PaperPlansTable } from '../PaperPlansTable';
-import { latestPlanSession, planReasonText } from '../paperFacts';
+import { latestPlanSession, marketGateFacts, planReasonText } from '../paperFacts';
+
+describe('marketGateFacts', () => {
+  const riskOff = { controlEnabled: true, regime: 'risk_off', entryAllowed: true, blockNewRisk: false };
+
+  it('allows entry on a risk_off day only when the backend granted the red-light trial', () => {
+    expect(marketGateFacts({ ...riskOff, redLightTrial: { enabled: true, granted: true } }).entryAllowed).toBe(true);
+    expect(marketGateFacts({ ...riskOff, redLightTrial: { enabled: true, granted: false } }).entryAllowed).toBe(false);
+    expect(marketGateFacts(riskOff).entryAllowed).toBe(false);
+  });
+
+  it('keeps unavailable and explicitly blocked contexts closed even with a granted trial', () => {
+    const granted = { redLightTrial: { granted: true } };
+    expect(marketGateFacts({ ...riskOff, ...granted, regime: 'unavailable' }).entryAllowed).toBe(false);
+    expect(marketGateFacts({ ...riskOff, ...granted, blockNewRisk: true }).entryAllowed).toBe(false);
+  });
+});
 
 const basePlan: PaperPlan = {
   id: 1,

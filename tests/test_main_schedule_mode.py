@@ -8,7 +8,7 @@ import socket
 import tempfile
 import threading
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -685,6 +685,100 @@ class MainScheduleModeTestCase(unittest.TestCase):
         self.assertEqual(observed["during"], ({"status": "skipped", "reason": "session_claimed_by_other_instance"}, 0))
         self.assertEqual(after_failure, {"status": "skipped", "reason": "session_claimed_by_other_instance"})
         self.assertEqual(after_calls, 0)
+
+    def _evening_retry_patches(self, pool_results):
+        return (
+            patch("main._market_opportunity_evening_last_session", None),
+            patch.dict("main._market_opportunity_evening_retry", {}, clear=True),
+            patch("main._market_opportunity_pool_enabled", return_value=True),
+            patch("src.core.trading_calendar.is_market_open", return_value=True),
+            patch("src.services.market_opportunity_service.MarketOpportunityService"),
+            patch("main._run_market_opportunity_pool_if_enabled", side_effect=pool_results),
+        )
+
+    @staticmethod
+    def _board_blocked(reason="market_themes_missing"):
+        return {"discovery": {"status": "blocked", "reason": reason}}
+
+    def test_evening_pool_retries_board_data_block_after_interval(self) -> None:
+        config = self._make_config(market_opportunity_mode="paper", market_opportunity_run_time="20:00")
+        self.evening_claim.side_effect = lambda session, attempt=0: {"claimed": True, "lease_key": f"k{attempt}"}
+        results = [self._board_blocked(), {"discovery": {"status": "analyzing", "reason": None}}]
+        p_last, p_retry, p_enabled, p_cal, p_service, p_pool = self._evening_retry_patches(results)
+        with p_last, p_retry, p_enabled, p_cal, p_service as service_cls, p_pool as pool:
+            service_cls.return_value.market_review_readiness.return_value = {"ready": True, "session": "2026-10-09"}
+            with patch("main.datetime", self._china_clock(datetime(2026, 10, 9, 20, 25))):
+                first = main._run_market_opportunity_pool_evening_if_due(config)
+            with patch("main.datetime", self._china_clock(datetime(2026, 10, 9, 20, 35))):
+                waiting = main._run_market_opportunity_pool_evening_if_due(config)
+            with patch("main.datetime", self._china_clock(datetime(2026, 10, 9, 20, 40))):
+                retried = main._run_market_opportunity_pool_evening_if_due(config)
+            with patch("main.datetime", self._china_clock(datetime(2026, 10, 9, 21, 0))):
+                done = main._run_market_opportunity_pool_evening_if_due(config)
+
+        self.assertIsNone(first)
+        self.assertEqual(waiting, {"status": "skipped", "reason": "board_data_retry_pending"})
+        self.assertIsNone(retried)
+        self.assertEqual(done, {"status": "skipped", "reason": "already_ran_today"})
+        self.assertEqual(pool.call_count, 2)
+        attempts = [call.kwargs.get("attempt", 0) for call in self.evening_claim.call_args_list]
+        self.assertEqual(attempts, [0, 1])
+
+    def test_evening_pool_board_data_retries_are_bounded(self) -> None:
+        config = self._make_config(market_opportunity_mode="paper", market_opportunity_run_time="20:00")
+        self.evening_claim.side_effect = lambda session, attempt=0: {"claimed": True, "lease_key": f"k{attempt}"}
+        p_last, p_retry, p_enabled, p_cal, p_service, p_pool = self._evening_retry_patches(
+            [self._board_blocked("theme_constituents_unavailable")] * 10
+        )
+        with p_last, p_retry, p_enabled, p_cal, p_service as service_cls, p_pool as pool:
+            service_cls.return_value.market_review_readiness.return_value = {"ready": True, "session": "2026-10-09"}
+            for minute in range(0, 120, 5):
+                clock = datetime(2026, 10, 9, 20, 0) + timedelta(minutes=minute)
+                with patch("main.datetime", self._china_clock(clock)):
+                    main._run_market_opportunity_pool_evening_if_due(config)
+
+        self.assertEqual(pool.call_count, 1 + main._MARKET_OPPORTUNITY_EVENING_MAX_RETRIES)
+
+    def test_evening_pool_does_not_retry_non_board_blocks_or_after_cutoff(self) -> None:
+        config = self._make_config(market_opportunity_mode="paper", market_opportunity_run_time="20:00")
+        self.evening_claim.side_effect = lambda session, attempt=0: {"claimed": True, "lease_key": f"k{attempt}"}
+        for first_clock, result in (
+            (datetime(2026, 10, 9, 20, 25), {"discovery": {"status": "blocked", "reason": "llm_budget_exhausted"}}),
+            (datetime(2026, 10, 9, 23, 20), self._board_blocked()),
+        ):
+            with self.subTest(reason=result["discovery"]["reason"], clock=first_clock):
+                self.evening_claim.reset_mock()
+                p_last, p_retry, p_enabled, p_cal, p_service, p_pool = self._evening_retry_patches([result] * 5)
+                with p_last, p_retry, p_enabled, p_cal, p_service as service_cls, p_pool as pool:
+                    service_cls.return_value.market_review_readiness.return_value = {
+                        "ready": True, "session": "2026-10-09",
+                    }
+                    with patch("main.datetime", self._china_clock(first_clock)):
+                        main._run_market_opportunity_pool_evening_if_due(config)
+                    with patch("main.datetime", self._china_clock(first_clock + timedelta(minutes=20))):
+                        again = main._run_market_opportunity_pool_evening_if_due(config)
+
+                self.assertEqual(again, {"status": "skipped", "reason": "already_ran_today"})
+                self.assertEqual(pool.call_count, 1)
+
+    def test_evening_pool_board_retry_runs_once_across_scheduler_instances(self) -> None:
+        self._with_temp_lease_db()
+
+        def claim(owner_id, attempt):
+            with patch.dict(os.environ, {"DSA_SCHEDULER_OWNER_ID": owner_id}, clear=False):
+                return _REAL_EVENING_CLAIM("2026-10-09", attempt=attempt)
+
+        base = claim("analyzer:1", 0)
+        retry = claim("analyzer:1", 1)
+        other_instance = claim("server:1", 1)
+        _REAL_EVENING_FINISH(retry["lease_key"])
+        after_finish = claim("server:1", 1)
+
+        self.assertTrue(base["claimed"])
+        self.assertTrue(retry["claimed"])
+        self.assertNotEqual(base["lease_key"], retry["lease_key"])
+        self.assertFalse(other_instance["claimed"])
+        self.assertFalse(after_finish["claimed"])
 
     def test_evening_pool_unavailable_session_claim_skips_without_consuming_session(self) -> None:
         config = self._make_config(market_opportunity_mode="paper", market_opportunity_run_time="20:00")

@@ -1082,18 +1082,18 @@ def _run_paper_trading_monitor_if_enabled(config: Config) -> None:
         raise
 
 
-def _run_market_opportunity_pool_if_enabled(config: Config) -> None:
+def _run_market_opportunity_pool_if_enabled(config: Config) -> Optional[Dict[str, Any]]:
     """Run the market-review driven opportunity pool after a completed batch."""
 
     if not _market_opportunity_pool_enabled(config):
-        return
+        return None
     try:
         from src.services.market_opportunity_service import MarketOpportunityService
 
         region = _resolve_market_opportunity_region(config)
         if region is None:
             logger.info("大盘风口机会池跳过: market_review_region 不包含 A 股 CN")
-            return
+            return None
         stats = MarketOpportunityService(config=config).run_after_market_review(
             market=region,
             current_time=datetime.now(timezone.utc),
@@ -1116,6 +1116,7 @@ def _run_market_opportunity_pool_if_enabled(config: Config) -> None:
             research.get("block_reason"),
             research_outcomes if isinstance(research_outcomes, dict) else {},
         )
+        return stats if isinstance(stats, dict) else None
     except Exception as exc:
         logger.warning("大盘风口机会池失败（已保留分析报告）: %s", exc, exc_info=True)
         raise
@@ -1141,6 +1142,24 @@ def _resolve_market_opportunity_region(config: Config) -> Optional[str]:
 
 
 _market_opportunity_evening_last_session: Optional[str] = None
+# 板块数据源失败导致当日发现被阻断时，同一交易日内有限次重试：{session: (已重试次数, 下次可重试时间)}。
+_market_opportunity_evening_retry: Dict[str, Tuple[int, datetime]] = {}
+_MARKET_OPPORTUNITY_EVENING_MAX_RETRIES = 3
+_MARKET_OPPORTUNITY_EVENING_RETRY_INTERVAL = timedelta(minutes=15)
+_MARKET_OPPORTUNITY_EVENING_RETRY_CUTOFF = "23:30"
+_MARKET_OPPORTUNITY_BOARD_DATA_BLOCKS = frozenset({"market_themes_missing", "theme_constituents_unavailable"})
+
+
+def _market_opportunity_board_data_block(stats: Any) -> Optional[str]:
+    """板块数据不可用导致的阻断才值得重试；其余阻断（预算、红灯等）当日结论不变。"""
+
+    if not isinstance(stats, dict):
+        return None
+    discovery = stats.get("discovery")
+    if not isinstance(discovery, dict) or discovery.get("status") != "blocked":
+        return None
+    reason = str(discovery.get("reason") or "")
+    return reason if reason in _MARKET_OPPORTUNITY_BOARD_DATA_BLOCKS else None
 
 # The server's runtime scheduler and the analyzer's CLI scheduler both register
 # the evening task.  Their shared lease is per 5-minute bucket, so a later
@@ -1150,15 +1169,17 @@ _MARKET_OPPORTUNITY_EVENING_SESSION_TASK = "market_opportunity_evening_session"
 _MARKET_OPPORTUNITY_EVENING_SESSION_LEASE_SECONDS = 3 * 3600
 
 
-def _claim_market_opportunity_evening_session(session_key: str) -> Dict[str, Any]:
+def _claim_market_opportunity_evening_session(session_key: str, attempt: int = 0) -> Dict[str, Any]:
     from src.services.scheduler_heartbeat import claim_scheduler_task_bucket
 
+    # 每次板块数据重试单独占一个租约桶（会话零点 + attempt 秒），跨实例仍然每次只跑一遍。
     return claim_scheduler_task_bucket(
         task_name=_MARKET_OPPORTUNITY_EVENING_SESSION_TASK,
-        bucket_started_at=datetime.combine(date.fromisoformat(session_key), datetime_time()),
+        bucket_started_at=datetime.combine(date.fromisoformat(session_key), datetime_time())
+        + timedelta(seconds=max(0, int(attempt))),
         lease_seconds=_MARKET_OPPORTUNITY_EVENING_SESSION_LEASE_SECONDS,
         owner_kind="evening_pool",
-        details={"session": session_key},
+        details={"session": session_key, "attempt": int(attempt)},
     )
 
 
@@ -1195,8 +1216,17 @@ def _run_market_opportunity_pool_evening_if_due(config: Config):
         return {"status": "skipped", "reason": "before_run_time"}
     session_key = china_now.date().isoformat()
     global _market_opportunity_evening_last_session
+    retry_attempt = 0
     if _market_opportunity_evening_last_session == session_key:
-        return {"status": "skipped", "reason": "already_ran_today"}
+        pending = _market_opportunity_evening_retry.get(session_key)
+        if pending is None:
+            return {"status": "skipped", "reason": "already_ran_today"}
+        retry_attempt, retry_at = pending
+        if china_now.strftime("%H:%M") >= _MARKET_OPPORTUNITY_EVENING_RETRY_CUTOFF:
+            _market_opportunity_evening_retry.pop(session_key, None)
+            return {"status": "skipped", "reason": "already_ran_today"}
+        if china_now < retry_at:
+            return {"status": "skipped", "reason": "board_data_retry_pending"}
     try:
         from src.core.trading_calendar import is_market_open
 
@@ -1224,7 +1254,11 @@ def _run_market_opportunity_pool_evening_if_due(config: Config):
     if not readiness.get("ready"):
         return {"status": "skipped", "reason": str(readiness.get("reason") or "market_review_not_ready")}
     try:
-        claim = _claim_market_opportunity_evening_session(session_key)
+        claim = (
+            _claim_market_opportunity_evening_session(session_key, attempt=retry_attempt)
+            if retry_attempt
+            else _claim_market_opportunity_evening_session(session_key)
+        )
     except Exception as exc:
         # Unverifiable claim: do not run (could duplicate) and do not consume
         # the session; the next tick tries again.
@@ -1235,19 +1269,35 @@ def _run_market_opportunity_pool_evening_if_due(config: Config):
         # can still be taken over by this instance later.
         return {"status": "skipped", "reason": "session_claimed_by_other_instance"}
     _market_opportunity_evening_last_session = session_key
+    _market_opportunity_evening_retry.pop(session_key, None)
     logger.info(
-        "大盘风口机会池晚间运行开始: run_time=%s session=%s market_review_id=%s",
+        "大盘风口机会池晚间运行开始: run_time=%s session=%s market_review_id=%s attempt=%s",
         run_time,
         readiness.get("session"),
         readiness.get("report_id"),
+        retry_attempt,
     )
     lease_key = str(claim.get("lease_key") or "")
     try:
-        _run_market_opportunity_pool_if_enabled(config)
+        stats = _run_market_opportunity_pool_if_enabled(config)
     except Exception as exc:
         _finish_market_opportunity_evening_session(lease_key, error_message=str(exc) or type(exc).__name__)
         raise
     _finish_market_opportunity_evening_session(lease_key)
+    board_block = _market_opportunity_board_data_block(stats)
+    if board_block and retry_attempt < _MARKET_OPPORTUNITY_EVENING_MAX_RETRIES:
+        next_attempt = retry_attempt + 1
+        retry_at = china_now + _MARKET_OPPORTUNITY_EVENING_RETRY_INTERVAL
+        _market_opportunity_evening_retry[session_key] = (next_attempt, retry_at)
+        logger.warning(
+            "大盘风口机会池因板块数据不可用被阻断（%s），将于 %s 第 %s/%s 次重试",
+            board_block,
+            retry_at.strftime("%H:%M"),
+            next_attempt,
+            _MARKET_OPPORTUNITY_EVENING_MAX_RETRIES,
+        )
+    elif board_block:
+        logger.warning("大盘风口机会池板块数据重试已用完（%s），本交易日不再重试", board_block)
     return None
 
 

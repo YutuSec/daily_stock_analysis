@@ -10,6 +10,7 @@ import pytest
 import requests
 
 from data_provider.csrc_board_provider import CsrcBoardConstituentProvider
+import data_provider.csrc_board_provider as csrc_module
 
 
 SESSION = date(2026, 9, 14)
@@ -101,10 +102,10 @@ def _wire(monkeypatch, rows, changes=None, *, omit_symbols=frozenset(), duplicat
         call_name = kwargs.pop("call_name")
         timeout = kwargs.pop("timeout")
         if call_name == "csrc_classification":
-            assert timeout == 60.0
+            assert timeout == csrc_module._CLASSIFICATION_TIMEOUT_SECONDS
             return func()
         assert call_name == "csrc_tencent_quotes"
-        assert 0 < timeout <= 120.0
+        assert 0 < timeout <= csrc_module._MAX_BUILD_SECONDS
         return func(*args, **kwargs)
 
     def fake_get(url, headers=None, timeout=None):
@@ -329,7 +330,8 @@ def test_shared_cache_date_rollover_singleflight_cooldown_and_budgets(monkeypatc
 
     CsrcBoardConstituentProvider._reset_shared_cache_for_tests()
     monkeypatch.setattr("data_provider.sina_board_provider._fetch_csrc_industries", fake_classification)
-    monotonic = iter([0.0, 0.0, 0.0, 121.0, 121.0])
+    over_budget = csrc_module._MAX_BUILD_SECONDS + 1.0
+    monotonic = iter([0.0, 0.0, 0.0, over_budget, over_budget])
     monkeypatch.setattr("data_provider.csrc_board_provider.time.monotonic", lambda: next(monotonic))
     with pytest.raises(TimeoutError, match="csrc_tencent_build_timeout"):
         CsrcBoardConstituentProvider().get_sector_rankings()
@@ -347,10 +349,10 @@ def test_quote_stage_timeout_uses_remaining_budget_and_does_not_cache(monkeypatc
         call_name = kwargs.pop("call_name")
         timeout = kwargs.pop("timeout")
         if call_name == "csrc_classification":
-            assert timeout == 60.0
+            assert timeout == csrc_module._CLASSIFICATION_TIMEOUT_SECONDS
             return func()
         assert call_name == "csrc_tencent_quotes"
-        assert 0 < timeout <= 120.0
+        assert 0 < timeout <= csrc_module._MAX_BUILD_SECONDS
         calls["quote_timeout"] += 1
         if quote_should_timeout:
             raise TimeoutError("quote_stage_timeout")

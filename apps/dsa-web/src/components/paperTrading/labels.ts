@@ -73,6 +73,13 @@ const marketReasonLabels: Record<string, LabelTable> = {
   market_context_risk_off: { zh: '大盘风险偏高', en: 'Market risk off' },
   market_context_unavailable: { zh: '大盘判断不可用', en: 'Market judgement unavailable' },
   market_context_cautious: { zh: '大盘判断谨慎', en: 'Market judgement cautious' },
+  red_light_trial_medium_trend_intact: { zh: '红灯试单：沪深300中期趋势完好，1/4 仓位', en: 'Red-light trial: CSI 300 medium trend intact, quarter size' },
+  index_below_ma60: { zh: '沪深300低于MA60', en: 'CSI 300 below MA60' },
+  index_ma20_declining: { zh: '沪深300 MA20 走弱', en: 'CSI 300 MA20 declining' },
+  index_extreme_shock: { zh: '沪深300当日极端下跌', en: 'CSI 300 extreme drop today' },
+  index_window_insufficient: { zh: '沪深300历史数据不足', en: 'CSI 300 history insufficient' },
+  index_bar_not_as_of: { zh: '沪深300缺少当日K线', en: 'CSI 300 bar missing for the session' },
+  index_window_gap: { zh: '沪深300K线有缺口', en: 'CSI 300 history has gaps' },
 };
 
 const lockStateLabels: Record<string, LabelTable> = {
