@@ -33,6 +33,7 @@ class BacktestServiceTestCase(unittest.TestCase):
                 "ENV_FILE",
                 "DATABASE_PATH",
                 "BACKTEST_EVAL_WINDOW_DAYS",
+                "BACKTEST_ENGINE_VERSION",
             )
         }
         self._env_path = os.path.join(self._temp_dir.name, ".env")
@@ -42,6 +43,8 @@ class BacktestServiceTestCase(unittest.TestCase):
         os.environ["ENV_FILE"] = self._env_path
         os.environ["DATABASE_PATH"] = self._db_path
         os.environ["BACKTEST_EVAL_WINDOW_DAYS"] = "3"
+        # 既有用例按 v1 口径构造数据；v2 口径由专门用例显式切换
+        os.environ["BACKTEST_ENGINE_VERSION"] = "v1"
 
         Config._instance = None
         DatabaseManager.reset_instance()
@@ -2605,6 +2608,48 @@ class BacktestServiceTestCase(unittest.TestCase):
                 session.query(BacktestResult).filter(BacktestResult.code == "000858").count(),
                 1,
             )
+
+
+    def test_v2_records_benchmark_excess_and_skill(self) -> None:
+        os.environ["BACKTEST_ENGINE_VERSION"] = "v2"
+        Config._instance = None
+        try:
+            with self.db.get_session() as session:
+                row = session.query(AnalysisHistory).filter_by(query_id="q1").one()
+                snapshot = json.loads(row.context_snapshot)
+                snapshot["skill_routing"] = {"skill_id": "hot_theme", "regime": "sector_hot"}
+                row.context_snapshot = json.dumps(snapshot)
+                session.add_all([
+                    StockDaily(code="000300.SH", date=date(2024, 1, 1), close=4000.0),
+                    StockDaily(code="000300.SH", date=date(2024, 1, 4), close=3920.0),
+                ])
+                session.commit()
+            stats = BacktestService(self.db).run_backtest(code="600519", force=True, eval_window_days=3, min_age_days=0)
+            self.assertEqual(stats["completed"], 1)
+            with self.db.get_session() as session:
+                result = session.query(BacktestResult).filter_by(engine_version="v2").one()
+                self.assertEqual(result.skill_id, "hot_theme")
+                self.assertEqual(result.benchmark_code, "000300.SH")
+                self.assertAlmostEqual(result.benchmark_return_pct, -2.0)
+                self.assertAlmostEqual(result.excess_return_pct, 9.0)
+            summary = BacktestService(self.db).get_summary(scope="overall", code=None, eval_window_days=3)
+            self.assertEqual(summary["engine_version"], "v2")
+            self.assertEqual(summary["benchmark_evaluable_count"], 1)
+            self.assertAlmostEqual(summary["avg_excess_return_pct"], 9.0)
+            self.assertIn("hot_theme", summary["skill_breakdown"])
+            self.assertNotIn("extra_metrics", summary["diagnostics"])
+        finally:
+            os.environ["BACKTEST_ENGINE_VERSION"] = "v1"
+            Config._instance = None
+
+    def test_missing_benchmark_bar_leaves_excess_empty(self) -> None:
+        stats = BacktestService(self.db).run_backtest(code="600519", force=True, eval_window_days=3, min_age_days=0)
+        self.assertEqual(stats["completed"], 1)
+        with self.db.get_session() as session:
+            result = session.query(BacktestResult).one()
+            self.assertEqual(result.benchmark_code, "000300.SH")
+            self.assertIsNone(result.benchmark_return_pct)
+            self.assertIsNone(result.excess_return_pct)
 
 
 if __name__ == "__main__":

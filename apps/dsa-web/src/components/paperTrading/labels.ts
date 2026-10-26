@@ -26,6 +26,16 @@ const styleLabels: Record<string, LabelTable> = {
   trend: { zh: '长线', en: 'Trend' },
 };
 
+const skillLabels: Record<string, LabelTable> = {
+  bull_trend: { zh: '默认多头趋势', en: 'Bull trend' },
+  shrink_pullback: { zh: '缩量回踩', en: 'Shrink pullback' },
+  ma_golden_cross: { zh: '均线金叉', en: 'MA golden cross' },
+  volume_breakout: { zh: '放量突破', en: 'Volume breakout' },
+  box_oscillation: { zh: '箱体震荡', en: 'Box oscillation' },
+  bottom_volume: { zh: '底部放量', en: 'Bottom volume' },
+  hot_theme: { zh: '热点题材', en: 'Hot theme' },
+};
+
 const actionLabels: Record<string, LabelTable> = {
   buy: { zh: '买入', en: 'Buy' },
   add: { zh: '加仓', en: 'Add' },
@@ -197,6 +207,7 @@ const syncStatusLabels: Record<string, LabelTable> = {
 const lookups: Record<string, Record<string, LabelTable>> = {
   source: sourceKindLabels,
   style: styleLabels,
+  skill: skillLabels,
   action: actionLabels,
   planStatus: planStatusLabels,
   regime: regimeLabels,

@@ -177,6 +177,21 @@ class BacktestEngine:
             return "flat"
         return None
 
+    @staticmethod
+    def direction_for_engine(direction: str, engine_version: Optional[str]) -> str:
+        """Apply the engine-version scoring contract to an inferred direction.
+
+        ``v1`` scores watch/wait as "price stays within the neutral band", so a
+        correct stay-out call during a real decline counts as a loss.  Later
+        engines score watch/wait as a cash decision (``cash_wait``): avoiding a
+        material decline is a win, missing a material rise is a loss, and moves
+        inside the band are neutral.
+        """
+
+        if direction == "flat" and str(engine_version or "v1").strip().lower() != "v1":
+            return "cash_wait"
+        return direction
+
     @classmethod
     def position_for_action(cls, action: Optional[str]) -> Optional[str]:
         normalized = cls._normalize_text(action)
@@ -246,7 +261,7 @@ class BacktestEngine:
         else:
             stock_return_pct = (end_close - start_price) / start_price * 100
 
-        direction_expected = resolved_direction
+        direction_expected = cls.direction_for_engine(resolved_direction, config.engine_version)
         position = resolved_position
 
         outcome, direction_correct = cls._classify_outcome(
@@ -583,6 +598,8 @@ class BacktestEngine:
 
         advice_breakdown = cls._compute_advice_breakdown(completed)
         diagnostics = cls._compute_diagnostics(results_list)
+        benchmark_metrics = cls._compute_benchmark_metrics(completed)
+        skill_breakdown = cls._compute_skill_breakdown(completed)
 
         return {
             "scope": scope,
@@ -617,7 +634,50 @@ class BacktestEngine:
             "avg_days_to_first_hit": avg_days_to_first_hit,
             "advice_breakdown": advice_breakdown,
             "diagnostics": diagnostics,
+            **benchmark_metrics,
+            "skill_breakdown": skill_breakdown,
         }
+
+    @classmethod
+    def _compute_benchmark_metrics(cls, completed: List[BacktestResultLike]) -> Dict[str, Any]:
+        """Benchmark-relative metrics; rows without a benchmark are excluded, not zeroed."""
+
+        evaluable = [
+            row for row in completed
+            if cls._finite_optional_float(getattr(row, "excess_return_pct", None)) is not None
+        ]
+        excess = [float(getattr(row, "excess_return_pct")) for row in evaluable]
+        return {
+            "benchmark_evaluable_count": len(evaluable),
+            "avg_benchmark_return_pct": cls._average(
+                [getattr(row, "benchmark_return_pct", None) for row in evaluable]
+            ),
+            "avg_excess_return_pct": cls._average(excess),
+            "excess_positive_rate_pct": (
+                round(sum(1 for value in excess if value > 0) / len(excess) * 100, 2)
+                if excess
+                else None
+            ),
+        }
+
+    @classmethod
+    def _compute_skill_breakdown(cls, completed: List[BacktestResultLike]) -> Dict[str, Any]:
+        buckets: Dict[str, List[BacktestResultLike]] = {}
+        for row in completed:
+            skill = str(getattr(row, "skill_id", None) or "").strip() or "(unrecorded)"
+            buckets.setdefault(skill, []).append(row)
+        breakdown: Dict[str, Any] = {}
+        for skill, rows in sorted(buckets.items()):
+            correct = sum(1 for row in rows if row.direction_correct is True)
+            evaluable = sum(1 for row in rows if row.direction_correct is not None)
+            breakdown[skill] = {
+                "completed": len(rows),
+                "direction_evaluable": evaluable,
+                "direction_accuracy_pct": round(correct / evaluable * 100, 2) if evaluable else None,
+                "avg_stock_return_pct": cls._average([row.stock_return_pct for row in rows]),
+                **cls._compute_benchmark_metrics(rows),
+            }
+        return breakdown
 
     @staticmethod
     def _normalize_text(value: Optional[str]) -> str:
@@ -761,7 +821,7 @@ class BacktestEngine:
                 return "loss", False
             return "neutral", None
 
-        if direction_expected == "down":
+        if direction_expected in ("down", "cash_wait"):
             if r <= -band:
                 return "win", True
             if r >= band:
@@ -775,7 +835,7 @@ class BacktestEngine:
                 return "loss", False
             return "neutral", None
 
-        # flat
+        # flat (engine v1 watch/wait contract)
         if abs(r) <= band:
             return "win", True
         return "loss", False

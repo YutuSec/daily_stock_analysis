@@ -1325,6 +1325,8 @@ The backtesting module automatically validates historical AI analysis records ag
 4. Separately evaluates holding decisions when report-time holding state and action were explicitly frozen
 5. Evaluates stop-loss/take-profit hit conditions and simulates execution returns
 6. Aggregates by overall, stock, and model dimensions
+7. For A-share reports, records the CSI 300 return over the exact same start/end sessions and the excess return (`benchmark_return_pct` / `excess_return_pct`); if the index bar for either session is missing the fields stay empty and are excluded from excess statistics
+8. Records the report's primary strategy `skill_id`; summaries expose `skill_breakdown` grouped by strategy, with legacy reports under `(unrecorded)`
 
 Per-result `action/action_label/operation_advice` fields display the account-effective action selected by the report-time frozen holding state, so an empty report is not presented as reduce/sell. Direction accuracy still uses the general final action from step 3, while holding metrics still use the holding branch from step 4; correcting display does not collapse the two metric families.
 
@@ -1335,7 +1337,29 @@ Per-result `action/action_label/operation_advice` fields display the account-eff
 | Buy / Add / Strong Buy | long | up | Return >= neutral band |
 | Sell / Reduce / Strong Sell | cash | down | Decline >= neutral band |
 | Hold / Hold and Watch / Range-bound Watch / Shakeout Watch / Hold and watch | long | not_down | No significant decline |
-| Wait / Observe | cash | flat | Price within neutral band |
+| Wait / Observe (v2, default) | cash | cash_wait | Decline >= neutral band (loss avoided); rise >= band is a loss; inside the band is excluded |
+| Wait / Observe (v1) | cash | flat | Price within neutral band |
+
+v1 treats watch as "the price will not move", so avoiding a decline in a weak market counts as wrong and drags direction accuracy down. v2 scores watch as a cash decision. Results are stored per `engine_version`, so switching versions does not delete older results. In weak markets, prefer average excess return and beat-benchmark rate over absolute return.
+
+### Per-stock skill routing
+
+On the standard (non-agent) analysis path, when `AGENT_SKILL_ROUTING=auto`, `AGENT_SKILLS` is not set, and the request does not name skills, each stock gets one primary skill:
+
+| Case | Regime | Primary skill |
+|------|--------|---------------|
+| Open paper position | — | Entry skill and trading style frozen at purchase; legacy positions without a recorded skill use `bull_trend` |
+| Opportunity-pool candidate | sector_hot | `hot_theme` |
+| Strong bull / bull alignment | trending_up | `bull_trend` (prompt identical to the previous default path) |
+| Weak bull (MA5 > MA10, MA10 < MA20) | trending_up | `ma_golden_cross` (full-alignment skills skipped) |
+| Consolidation / weak bear | sideways | `box_oscillation` |
+| Bear / strong bear (stock) | trending_down | `bottom_volume` |
+| Bear / strong bear (ETF) | trending_down | `bull_trend` (bottom volume does not apply to ETFs) |
+| Trend data unavailable | — | `bull_trend` |
+
+Candidate order comes from the project's own `market_regimes` mapping (`get_regime_skill_ids`). This routing only adds a per-stock regime from the stock's MA alignment and skips candidates whose entry premise the stock cannot meet (`bull_trend`/`shrink_pullback` need a full bull alignment, `volume_breakout` needs heavy volume up, `bottom_volume` needs a bear trend and is not used for ETFs). Only price-rule skills with an entry/stop/target framework are routable (`bull_trend`, `shrink_pullback`, `ma_golden_cross`, `volume_breakout`, `box_oscillation`, `bottom_volume`, `hot_theme`). The decision, including skipped candidates and reasons, is stored in the report snapshot (`skill_routing`) and signal metadata, frozen onto plans and positions (`entry_skill_id`), and backtests group by `skill_id`. Agent specialist mode uses its own `SkillRouter` and bypasses this routing.
+
+The standard path cannot call data tools, so tool calls named in strategy instructions (`get_daily_history` ...) cannot run. When a stock routes to a non-default skill, the pipeline computes that skill's evidence from the daily bars it already loaded and adds a "Strategy evidence" table to the prompt (`bull_trend` and `hot_theme` get none, so their prompts are unchanged): golden-cross timing and gaps for `ma_golden_cross`; 60-session box top/bottom (excluding the last 2), width, touches, validity, zone and two-close breakout for `box_oscillation`; 20-day decline, volume surge, pre-surge shrink, up candle, close vs prior 20-day low and lower shadow for `bottom_volume`; alignment and MA distances for `shrink_pullback`; resistance, volume ratio and close position for `volume_breakout`. Short history is flagged in the table, and the evidence is saved in the report snapshot as `skill_evidence`.
 
 ### Configuration
 
@@ -1346,7 +1370,7 @@ Set the following variables in `.env` (all optional, have defaults):
 | `BACKTEST_ENABLED` | `true` | Whether to auto-run backtest after daily analysis |
 | `BACKTEST_EVAL_WINDOW_DAYS` | `10` | Evaluation window (trading days) |
 | `BACKTEST_MIN_AGE_DAYS` | `14` | Only backtest records older than N days to avoid incomplete data |
-| `BACKTEST_ENGINE_VERSION` | `v1` | Engine version, used to distinguish results when logic is updated |
+| `BACKTEST_ENGINE_VERSION` | `v2` | Scoring version: `v2` scores watch as a cash decision and records CSI 300 excess return and strategy; `v1` is the legacy scoring |
 | `BACKTEST_NEUTRAL_BAND_PCT` | `2.0` | Neutral band threshold (%), ±2% treated as range-bound |
 | `PAPER_TRADING_ENABLED` | `false` | Build report-derived plans and run paper-trading monitoring |
 | `PAPER_TRADING_INTRADAY_ENABLED` | `false` | Enable realtime quote polling in schedule mode |

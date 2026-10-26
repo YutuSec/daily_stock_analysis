@@ -84,6 +84,10 @@ class BacktestResultItem(BaseModel):
     holding_decision_correct: Optional[bool] = None
     holding_outcome: Optional[str] = None
     holding_decision_return_pct: Optional[float] = None
+    benchmark_code: Optional[str] = None
+    benchmark_return_pct: Optional[float] = None
+    excess_return_pct: Optional[float] = None
+    skill_id: Optional[str] = None
 
 
 class BacktestResultsResponse(BaseModel):
@@ -129,6 +133,12 @@ class PerformanceMetrics(BaseModel):
     take_profit_trigger_rate: Optional[float] = None
     ambiguous_rate: Optional[float] = None
     avg_days_to_first_hit: Optional[float] = None
+
+    benchmark_evaluable_count: int = 0
+    avg_benchmark_return_pct: Optional[float] = None
+    avg_excess_return_pct: Optional[float] = None
+    excess_positive_rate_pct: Optional[float] = None
+    skill_breakdown: Dict[str, Any] = Field(default_factory=dict)
 
     advice_breakdown: Dict[str, Any] = Field(default_factory=dict)
     diagnostics: Dict[str, Any] = Field(default_factory=dict)

@@ -70,6 +70,7 @@ export const PaperLotsTable: React.FC<Props> = ({
       <td>
         <Badge variant={sourceKind === 'market_opportunity' ? 'info' : 'default'}>{label('source', sourceKind, locale)}</Badge>
         {lot.tradingStyle ? <div className="mt-1 text-xs text-secondary-text">{label('style', lot.tradingStyle, locale)}</div> : null}
+        {lot.entrySkillId ? <div className="mt-1 text-xs text-secondary-text">{locale === 'zh' ? '买入策略：' : 'Entry skill: '}{label('skill', lot.entrySkillId, locale)}</div> : null}
       </td>
     );
   };

@@ -39,6 +39,7 @@ export type PaperPlan = {
   weightedTargetPrice?: number | null;
   weightedRiskReward?: number | null;
   tradingStyle?: string | null;
+  entrySkillId?: string | null;
   tradingStylePolicyVersion?: string | null;
   tradingStyleSettings?: Record<string, unknown> | null;
   tradingStyleEvidence?: Record<string, unknown> | null;
@@ -269,6 +270,7 @@ export type PaperPosition = {
   /** 该批次开仓时冻结的最长持有交易日数，到达后按收盘时间退出 */
   maxHoldingSessions?: number | null;
   tradingStyle?: string | null;
+  entrySkillId?: string | null;
   tradingStylePolicyVersion?: string | null;
   tradingStyleSettings?: Record<string, unknown> | null;
   tradingStyleEvidence?: Record<string, unknown> | null;
@@ -686,6 +688,7 @@ export type PaperMonitorStatus = {
   minRiskReward: number;
   maxQuoteStaleSeconds: number;
   tradingStyle?: string | null;
+  entrySkillId?: string | null;
   tradingStyleSettings?: Record<string, unknown>;
   strategyThesisEnabled?: boolean;
   strategyEntryConfirmationSessions?: number | null;

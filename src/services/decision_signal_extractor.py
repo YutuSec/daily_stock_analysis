@@ -251,6 +251,13 @@ def build_decision_signal_payload_from_report(
     paper_style_metadata = _extract_paper_trading_style_metadata(context_snapshot)
     if paper_style_metadata:
         metadata.update(paper_style_metadata)
+    skill_routing = _as_mapping(_as_mapping(context_snapshot).get("skill_routing"))
+    if skill_routing.get("skill_id"):
+        metadata["analysis_skill_routing"] = {
+            key: skill_routing.get(key)
+            for key in ("skill_id", "regime", "source", "reason", "policy_version", "entry_skill_conflict")
+            if skill_routing.get(key) is not None
+        }
     metadata["holding_state"] = holding_state
     position_actions = _position_actions_snapshot(getattr(result, "position_actions", None))
     if position_actions:

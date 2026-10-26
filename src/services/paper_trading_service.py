@@ -553,7 +553,12 @@ class PaperTradingService:
             or metadata.get("horizon_source")
             or ""
         ).strip().lower() or None
+        skill_routing = metadata.get("analysis_skill_routing")
+        skill_routing = dict(skill_routing) if isinstance(skill_routing, Mapping) else {}
         return {
+            # 买入时的主策略随风格证据冻结到计划/持仓；旧报告为空，持仓分析沿用默认策略
+            "entry_skill_id": skill_routing.get("skill_id") or None,
+            "entry_skill_routing": skill_routing or None,
             "trading_style": style,
             "policy_version": TRADING_STYLE_POLICY_VERSION,
             "source": source,
@@ -690,6 +695,8 @@ class PaperTradingService:
             if getattr(row, "max_holding_sessions", None) != expected_max:
                 return None
             return {
+                "entry_skill_id": payload.get("entry_skill_id"),
+                "entry_skill_routing": payload.get("entry_skill_routing"),
                 "trading_style": style,
                 "policy_version": TRADING_STYLE_POLICY_VERSION,
                 "source": payload.get("source") or "existing_frozen_import_style",
@@ -3864,6 +3871,40 @@ class PaperTradingService:
         )
         return {"items": [self._serialize_adjustment(row) for row in rows], "total": total}
 
+    @classmethod
+    def _entry_strategy_context(cls, positions: Sequence[PaperPosition]) -> Dict[str, Any]:
+        """Entry skill/style frozen on the earliest open lot; later analysis keeps it.
+
+        ``positions`` are ordered newest first.  Lots bought under different
+        skills resolve to the earliest lot and are flagged as a conflict.
+        """
+
+        frozen: List[Tuple[Optional[str], Optional[str], Optional[Mapping[str, Any]]]] = []
+        for position in positions:
+            evidence, _ = cls._json_object(getattr(position, "trading_style_settings_json", None) or "{}")
+            evidence = evidence if isinstance(evidence, Mapping) else {}
+            skill = str(evidence.get("entry_skill_id") or "").strip() or None
+            style_context = evidence.get("style_context") if isinstance(evidence.get("style_context"), Mapping) else None
+            frozen.append((skill, getattr(position, "trading_style", None), style_context))
+        if not frozen:
+            return {}
+        earliest_skill, earliest_style, earliest_style_context = frozen[-1]
+        distinct_skills = {skill for skill, _, _ in frozen if skill}
+        result: Dict[str, Any] = {
+            "entry_skill_id": earliest_skill,
+            "entry_skill_conflict": len(distinct_skills) > 1,
+            "entry_trading_style": earliest_style,
+        }
+        if earliest_style and isinstance(earliest_style_context, Mapping) and isinstance(
+            earliest_style_context.get("settings"), Mapping
+        ):
+            result["entry_trading_style_context"] = {
+                **dict(earliest_style_context),
+                "trading_style": cls._normalize_trading_style(earliest_style),
+                "source": "frozen_position_entry",
+            }
+        return result
+
     def analysis_context_for_stock(
         self,
         *,
@@ -3979,6 +4020,7 @@ class PaperTradingService:
                 "market": market,
                 "stock_code": code,
                 **holding_context,
+                **self._entry_strategy_context(positions),
                 "holding_state": "holding",
                 "capital_account_id": account.id if account is not None else positions[0].capital_account_id,
                 "cash": float(account.cash or 0.0) if account is not None else None,
@@ -15235,6 +15277,7 @@ class PaperTradingService:
             "exit_legs": exit_contract.get("exit_legs") if exit_contract else [],
             "weighted_target_price": exit_contract.get("weighted_target_price") if exit_contract else None,
             "weighted_risk_reward": exit_contract.get("weighted_risk_reward") if exit_contract else None,
+            "entry_skill_id": style_evidence.get("entry_skill_id") if isinstance(style_evidence, Mapping) else None,
             "trading_style": trading_style,
             "trading_style_policy_version": getattr(row, "trading_style_policy_version", None),
             "trading_style_settings": trading_style_settings,
@@ -15625,6 +15668,7 @@ class PaperTradingService:
             "pending_exit_price": getattr(row, "pending_exit_price", None),
             "pending_exit_event_id": getattr(row, "pending_exit_event_id", None),
             "sellability_rule": getattr(row, "sellability_rule", None),
+            "entry_skill_id": style_evidence.get("entry_skill_id") if isinstance(style_evidence, Mapping) else None,
             "trading_style": getattr(row, "trading_style", None),
             "trading_style_policy_version": getattr(row, "trading_style_policy_version", None),
             "trading_style_settings": (

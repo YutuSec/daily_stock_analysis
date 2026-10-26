@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- [改进] 普通分析路由到非默认策略时，按该策略单独计算专用数据（均线金叉的上穿天数与量比、箱体震荡的 60 日箱体区间与触及次数、底部放量的跌幅/放量/收阳/守低等）并写入提示词与报告快照 `skill_evidence`，替代普通路径无法执行的工具调用；默认 `bull_trend` 提示词不变。
+- [修复] `strategies/shrink_pullback.yaml` 的 `market_regimes` 由 `[trending_down, sideways]` 改为 `[trending_up]`：该策略入场前提要求 MA5 > MA10 > MA20，原标签与前提矛盾，导致下跌/震荡市被优先选中后几乎必然给出观望；Agent 专家模式下跌市候选随之变为 `bottom_volume`，震荡市为 `box_oscillation`。
+- [改进] 普通分析按个股路由主策略（`AGENT_SKILL_ROUTING=auto` 且未指定策略时）：按个股均线排列判定市场状态，候选顺序取项目自带 `market_regimes` 映射并跳过前提不满足的策略：多头排列保持 `bull_trend` 且提示词不变，弱势多头用 `ma_golden_cross`，盘整/弱势空头用 `box_oscillation`，空头个股用 `bottom_volume`（ETF 回退默认策略），机会池候选用 `hot_theme`；模拟持仓再分析沿用买入时冻结的策略与交易风格（多笔不同策略取最早一笔并标记冲突），不再随当前配置漂移；路由结果写入报告快照、决策信号元数据与计划/持仓风格证据，回测按策略分组；批量并发下用 ContextVar 隔离每只股票的策略提示词；持仓明细显示买入策略。
+- [改进] 回测计分口径 v2（`BACKTEST_ENGINE_VERSION` 默认改为 `v2`）：观望/等待按空仓决策计分，躲过显著下跌算对、错过显著上涨算错、中性带内不计入，买入/卖出/持有口径不变；逐条结果新增同窗口沪深 300 收益与超额收益（基准缺日线时留空、不计入），汇总新增平均超额收益、跑赢基准比例和按报告策略分组的 `skill_breakdown`；`backtest_results` 新增 4 个可空列（SQLite 与 PostgreSQL 自动补列）；v1 结果按版本保留，可改回 `v1` 查看；同步回测页面、设置帮助、`.env.example` 与中英文完整指南。
 - [新功能] 报告推送总开关 `REPORT_NOTIFY_ENABLED`（默认 true）：设为 false 时个股、聚合日报、大盘复盘和合并推送只保存不推送，日志记为跳过而非失败；模拟交易开仓、T+1 待平仓、平仓的飞书提醒由 `PAPER_TRADING_FEISHU_NOTIFY` 单独控制，不受影响；同步 `.env.example`、设置帮助与中英文完整指南。
 - [新功能] 自选分级分析：新增 `WATCHLIST_TIERING_ENABLED`（默认关闭）、`WATCHLIST_REFRESH_TRADING_DAYS=3`、`WATCHLIST_ANOMALY_PCT_CHG=4`、`WATCHLIST_ANOMALY_VOLUME_RATIO=2`；开启后定时批次中有真实/模拟持仓或 active 计划的股票每天必分析，其余自选（含 ETF）按交易日刷新间隔或涨跌幅/量比异动触发，查询失败照常分析，跳过的股票不计入批次失败；多模型批次只分级一次；CLI `--stocks`、Web 手动分析与 `--force-run` 不受影响；同步 `.env.example`、设置帮助与中英文完整指南。
 - [改进] 机会池红灯研究限量：新增 `MARKET_OPPORTUNITY_RISK_OFF_MAX_CANDIDATES=2` 与 `MARKET_OPPORTUNITY_RISK_OFF_MIN_SCORE=80`，`risk_off` 日只把分数达标的前 N 只候选送研究分析，其余降为观察（`risk_off_research_cap`），手动重跑不突破上限，设为 0 时红灯日不送 LLM；绿黄灯日行为不变；同步 `.env.example`、设置帮助与中英文机会池文档。

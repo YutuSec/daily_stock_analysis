@@ -13,7 +13,9 @@ required_tools:
 aliases: [缩量回踩, 回踩]
 default_router: true
 default_priority: 40
-market_regimes: [trending_down, sideways]
+# 入场前提要求 MA5 > MA10 > MA20（上升趋势中的回踩），因此只适用于 trending_up；
+# 原先标为 [trending_down, sideways] 与前提矛盾，会在下跌/震荡市被优先选中后几乎必然给出观望。
+market_regimes: [trending_up]
 
 instructions: |
   **缩量回踩（Shrink Volume Pullback Strategy）**

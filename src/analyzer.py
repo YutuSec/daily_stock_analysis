@@ -15,6 +15,8 @@ import logging
 import math
 import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, List, Tuple, Callable
 
@@ -120,6 +122,12 @@ from src.market_phase_prompt import format_market_phase_prompt_section
 from src.market_structure_prompt import format_market_structure_prompt_section
 
 logger = logging.getLogger(__name__)
+
+# Per-call skill prompt override: (skill_instructions, default_skill_policy, use_legacy_default_prompt).
+# A ContextVar keeps concurrent batch threads sharing one analyzer from seeing each other's skills.
+_SKILL_PROMPT_OVERRIDE: ContextVar[Optional[Tuple[str, str, bool]]] = ContextVar(
+    "analyzer_skill_prompt_override", default=None
+)
 
 ANALYSIS_REPORT_TOOL_SCHEMA_VERSION = "analysis-report-tool-v1"
 
@@ -3280,8 +3288,36 @@ class GeminiAnalyzer:
         """Return the runtime config, honoring injected overrides for tests/pipeline."""
         return getattr(self, "_config_override", None) or get_config()
 
+    @contextmanager
+    def skill_prompt_override(self, skill_ids: Optional[List[str]]):
+        """Use ``skill_ids`` for prompts built inside this block (per call, thread-safe).
+
+        The analyzer instance is shared by every stock in a batch, so the
+        override lives in a context variable instead of on ``self``; the cached
+        batch-level prompt state is left untouched.
+        """
+
+        if not skill_ids:
+            yield
+            return
+        from src.agent.factory import resolve_skill_prompt_state
+
+        prompt_state = resolve_skill_prompt_state(self._get_runtime_config(), skills=list(skill_ids))
+        token = _SKILL_PROMPT_OVERRIDE.set((
+            prompt_state.skill_instructions,
+            prompt_state.default_skill_policy,
+            bool(getattr(prompt_state, "use_legacy_default_prompt", False)),
+        ))
+        try:
+            yield
+        finally:
+            _SKILL_PROMPT_OVERRIDE.reset(token)
+
     def _get_skill_prompt_sections(self) -> tuple[str, str, bool]:
         """Resolve skill instructions + default baseline + prompt mode."""
+        per_call_override = _SKILL_PROMPT_OVERRIDE.get()
+        if per_call_override is not None:
+            return per_call_override
         skill_instructions = getattr(self, "_skill_instructions_override", None)
         default_skill_policy = getattr(self, "_default_skill_policy_override", None)
         use_legacy_default_prompt = getattr(self, "_use_legacy_default_prompt_override", None)
@@ -6016,7 +6052,14 @@ class GeminiAnalyzer:
 **一致性约束**：
 {chr(10).join('- ' + note for note in consistency_notes)}
 """
-        
+
+        # 路由策略的专用数据（仅非默认策略；默认 bull_trend 提示词保持不变）
+        skill_evidence = context.get('skill_evidence')
+        if isinstance(skill_evidence, dict):
+            from src.services.skill_evidence import render_skill_evidence
+
+            prompt += render_skill_evidence(skill_evidence, report_language)
+
         # 添加昨日对比数据
         if 'yesterday' in context:
             volume_change = context.get('volume_change_ratio', 'N/A')

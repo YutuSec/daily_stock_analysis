@@ -533,7 +533,9 @@ class StockAnalysisPipeline:
                 else None
             )
             market = get_market_for_stock(normalize_stock_code(code))
-            paper_trading_style_context = self._paper_trading_style_context(code, market=market)
+            paper_trading_style_context = self._frozen_entry_style_context(portfolio_context) or (
+                self._paper_trading_style_context(code, market=market)
+            )
             market_phase_context = build_market_phase_context(
                 market=market,
                 current_time=current_time,
@@ -663,6 +665,7 @@ class StockAnalysisPipeline:
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
             style_indicator_snapshot: Optional[Dict[str, Any]] = None
+            trend_bars_df: Optional[pd.DataFrame] = None
             try:
                 from src.services.history_loader import get_frozen_target_date
                 _mkt = get_market_for_stock(normalize_stock_code(code))
@@ -691,11 +694,33 @@ class StockAnalysisPipeline:
                             else market_phase_context_dict.get('effective_daily_bar_date')
                         ),
                     )
+                    trend_bars_df = df
                     trend_result = self.trend_analyzer.analyze(df, code)
                     logger.info(f"{stock_name}({code}) 趋势分析: {trend_result.trend_status.value}, "
                               f"买入信号={trend_result.buy_signal.value}, 评分={trend_result.signal_score}")
             except Exception as e:
                 logger.warning(f"{stock_name}({code}) 趋势分析失败: {e}", exc_info=True)
+
+            # Step 3.5: 按个股走势/持仓冻结策略选择主策略（仅普通分析路径；Agent 路径有自己的路由）
+            skill_routing: Optional[Dict[str, Any]] = None
+            skill_evidence: Optional[Dict[str, Any]] = None
+            if not use_agent:
+                skill_routing = self._route_analysis_skill(
+                    code=code,
+                    stock_name=stock_name,
+                    trend_result=trend_result,
+                    selection_context=selection_context,
+                    portfolio_context=portfolio_context,
+                )
+                skill_evidence = self._compute_routed_skill_evidence(
+                    code=code,
+                    skill_routing=skill_routing,
+                    bars_df=trend_bars_df,
+                    trend_result=trend_result,
+                )
+                if skill_evidence is not None and skill_routing is not None:
+                    skill_routing["evidence_summary"] = skill_evidence.get("raw")
+                    skill_routing["evidence_sufficient"] = skill_evidence.get("sufficient")
 
             if use_agent:
                 logger.info(f"{stock_name}({code}) 启用 Agent 模式进行分析")
@@ -832,7 +857,11 @@ class StockAnalysisPipeline:
                 enhanced_context["selection_context"] = dict(selection_context)
             if isinstance(market_structure_context, dict):
                 enhanced_context["market_structure_context"] = market_structure_context
-            
+            if skill_routing is not None:
+                enhanced_context["skill_routing"] = dict(skill_routing)
+            if not use_agent and skill_evidence is not None:
+                enhanced_context["skill_evidence"] = skill_evidence
+
             # Step 7: 调用 AI 分析（传入增强的上下文和新闻）
             (
                 analysis_context_pack_summary,
@@ -877,13 +906,15 @@ class StockAnalysisPipeline:
                     model=getattr(self.config, "litellm_model", None),
                     call_type="analysis",
                 )
-                result = self.analyzer.analyze(
-                    enhanced_context,
-                    news_context=news_context,
-                    progress_callback=self._emit_progress,
-                    stream_progress_callback=_on_llm_stream,
-                    analysis_context_pack_summary=analysis_context_pack_summary,
-                )
+                routed_skill_ids = self._routed_skill_override_ids(skill_routing)
+                with self.analyzer.skill_prompt_override(routed_skill_ids):
+                    result = self.analyzer.analyze(
+                        enhanced_context,
+                        news_context=news_context,
+                        progress_callback=self._emit_progress,
+                        stream_progress_callback=_on_llm_stream,
+                        analysis_context_pack_summary=analysis_context_pack_summary,
+                    )
                 llm_duration_ms = int((time.monotonic() - llm_started_at) * 1000)
                 record_llm_run(
                     success=bool(result and getattr(result, "success", True)),
@@ -2954,7 +2985,95 @@ class StockAnalysisPipeline:
             snapshot["diagnostics"] = diagnostic_snapshot
         if self.analysis_skills is not None:
             snapshot["skills"] = list(self.analysis_skills)
+        skill_routing = enhanced_context.get("skill_routing")
+        if isinstance(skill_routing, dict) and skill_routing.get("skill_id"):
+            snapshot["skill_routing"] = dict(skill_routing)
         return snapshot
+
+    def _route_analysis_skill(
+        self,
+        *,
+        code: str,
+        stock_name: str,
+        trend_result: Any,
+        selection_context: Optional[Dict[str, Any]],
+        portfolio_context: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Pick one primary skill per stock; fail-open to the default prompt path."""
+
+        from src.services.analysis_skill_routing import route_analysis_skill, routing_enabled
+
+        try:
+            if not routing_enabled(self.config, requested_skills=self.analysis_skills):
+                return None
+            from src.agent.factory import get_skill_manager
+
+            catalog = list(get_skill_manager(self.config).list_skills())
+            available = {str(getattr(skill, "name", "")).strip() for skill in catalog}
+            routing = route_analysis_skill(
+                trend_result=trend_result,
+                code=code,
+                selection_context=selection_context,
+                portfolio_context=portfolio_context,
+                available_skill_ids=available,
+                skill_catalog=catalog,
+            )
+            logger.info(
+                "%s(%s) 策略路由: skill=%s regime=%s source=%s",
+                stock_name, code, routing["skill_id"], routing["regime"], routing["source"],
+            )
+            return routing
+        except Exception as exc:
+            logger.warning("%s(%s) 策略路由失败，沿用默认策略: %s", stock_name, code, exc)
+            return None
+
+    @staticmethod
+    def _compute_routed_skill_evidence(
+        *,
+        code: str,
+        skill_routing: Optional[Dict[str, Any]],
+        bars_df: Optional[pd.DataFrame],
+        trend_result: Any,
+    ) -> Optional[Dict[str, Any]]:
+        """Pre-compute the routed skill's price evidence; fail-open to no block."""
+
+        if not isinstance(skill_routing, dict) or not skill_routing.get("skill_id"):
+            return None
+        try:
+            from src.services.skill_evidence import compute_skill_evidence
+
+            return compute_skill_evidence(skill_routing["skill_id"], bars_df, trend_result)
+        except Exception as exc:
+            logger.warning("[%s] 策略专用数据计算失败，跳过: %s", code, exc)
+            return None
+
+    @staticmethod
+    def _frozen_entry_style_context(portfolio_context: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Held paper positions keep the trading style frozen at entry, not the current config."""
+
+        if not isinstance(portfolio_context, dict) or portfolio_context.get("holding_state") != "holding":
+            return None
+        frozen = portfolio_context.get("entry_trading_style_context")
+        if isinstance(frozen, dict) and frozen.get("trading_style") and isinstance(frozen.get("settings"), dict):
+            return dict(frozen)
+        return None
+
+    @staticmethod
+    def _routed_skill_override_ids(skill_routing: Optional[Dict[str, Any]]) -> Optional[List[str]]:
+        """Only override the prompt when routing moved away from the implicit default.
+
+        Keeping ``bull_trend`` on the existing default path leaves those prompts
+        byte-for-byte unchanged (legacy prompt mode and prompt cache included).
+        """
+
+        from src.services.analysis_skill_routing import DEFAULT_SKILL_ID
+
+        if not isinstance(skill_routing, dict):
+            return None
+        skill_id = str(skill_routing.get("skill_id") or "").strip()
+        if not skill_id or skill_id == DEFAULT_SKILL_ID:
+            return None
+        return [skill_id]
 
     def _report_execution_intent(self) -> Dict[str, Any]:
         intent = getattr(self, "execution_intent", None)
@@ -3417,6 +3536,9 @@ class StockAnalysisPipeline:
                 "unrealized_pnl",
                 "unrealized_return_pct",
                 "context_frozen_at",
+                "entry_skill_id",
+                "entry_skill_conflict",
+                "entry_trading_style",
             }
             sanitized["paper_holding_context"] = {
                 key: portfolio_context.get(key)

@@ -1500,6 +1500,8 @@ P5 在 Web `/decision-signals` 页面筛选区下方展示当前 outcome engine 
 4. 对明确保存了持仓状态与持仓动作的报告，单独计算持仓决策指标
 5. 评估止盈/止损命中情况，模拟执行收益
 6. 汇总为整体、单股和模型维度的表现指标
+7. A 股报告额外记录同一起止交易日的沪深 300 收益与超额收益（`benchmark_return_pct` / `excess_return_pct`）；基准缺少当日日线时留空，不计入超额统计
+8. 记录报告生成时使用的主策略 `skill_id`，汇总中的 `skill_breakdown` 按策略分组；旧报告归入 `(unrecorded)`
 
 逐条回测结果中的 `action/action_label/operation_advice` 按报告冻结持仓状态展示账户有效动作，避免空仓报告显示“减仓/卖出”；方向准确率仍使用第 3 步的通用最终动作，持仓指标仍使用第 4 步的持仓分支，因此两套指标不会因展示纠正而合并。
 
@@ -1510,7 +1512,39 @@ P5 在 Web `/decision-signals` 页面筛选区下方展示当前 outcome engine 
 | 买入/加仓/strong buy | long | up | 涨幅 ≥ 中性带 |
 | 卖出/减仓/strong sell | cash | down | 跌幅 ≥ 中性带 |
 | 持有/持有观察/震荡观望/洗盘观察/hold/hold and watch/range-bound watch/shakeout watch | long | not_down | 未显著下跌 |
-| 观望/等待/wait | cash | flat | 价格在中性带内 |
+| 观望/等待/wait（v2，默认） | cash | cash_wait | 跌幅 ≥ 中性带（躲过下跌）；涨幅 ≥ 中性带算错；带内不计入 |
+| 观望/等待/wait（v1） | cash | flat | 价格在中性带内 |
+
+v1 把观望当作“预测价格不动”，弱市里躲开下跌也会被算错，导致方向准确率被观望样本拉低；v2 按空仓决策计分。两个版本的结果按 `engine_version` 分开保存，切换版本不会删除旧结果。弱市中更应参考“平均超额收益 / 跑赢基准比例”，而不是绝对收益。
+
+### 个股策略路由
+
+普通分析路径（非 Agent）在 `AGENT_SKILL_ROUTING=auto` 且未配置 `AGENT_SKILLS`、请求也未指定策略时，按个股选择一个主策略：
+
+| 情形 | 市场状态 | 主策略 |
+|------|---------|-------|
+| 模拟持仓中 | — | 沿用买入时冻结的策略与交易风格；旧持仓未记录策略时用 `bull_trend` |
+| 机会池候选 | sector_hot | `hot_theme` |
+| 强势多头 / 多头排列 | trending_up | `bull_trend`（提示词与原默认路径完全一致） |
+| 弱势多头（MA5 > MA10，MA10 < MA20） | trending_up | `ma_golden_cross`（跳过要求完整多头排列的策略） |
+| 盘整 / 弱势空头 | sideways | `box_oscillation` |
+| 空头 / 强势空头（个股） | trending_down | `bottom_volume` |
+| 空头 / 强势空头（ETF） | trending_down | `bull_trend`（底部放量不适用 ETF） |
+| 趋势数据缺失 | — | `bull_trend` |
+
+候选顺序来自项目自带的 `market_regimes` 映射（`get_regime_skill_ids`），本路由只做两件事：按个股均线排列判定市场状态，并跳过前提不满足的候选（`bull_trend`/`shrink_pullback` 要求完整多头排列，`volume_breakout` 要求放量上涨，`bottom_volume` 要求空头且不用于 ETF）。只在给出入场/止损/目标框架的价格规则策略（`bull_trend`、`shrink_pullback`、`ma_golden_cross`、`volume_breakout`、`box_oscillation`、`bottom_volume`、`hot_theme`）中路由。路由结果（含被跳过的候选及原因）写入报告快照 `skill_routing` 和决策信号元数据，并随交易风格证据冻结到计划与持仓（`entry_skill_id`）；回测按 `skill_id` 分组统计。Agent 专家模式使用自己的 `SkillRouter`，不经过本路由。
+
+普通分析不能调用数据工具，策略说明里的 `get_daily_history` 等调用无法执行。路由到非默认策略时，程序会用已加载的日K为该策略单独计算专用数据，以"策略专用数据"表格放进提示词（默认 `bull_trend` 与 `hot_theme` 不加，提示词不变）：
+
+| 策略 | 专用数据 |
+|------|---------|
+| `ma_golden_cross` | MA5×MA10、MA10×MA20 最近上穿距今天数与间距、金叉日量比、MACD 状态、收盘相对 MA10 |
+| `box_oscillation` | 前 60 日箱顶/箱底（不含最近 2 日）、宽度、触及次数（±3%）、是否有效、当前区域、连续两日突破 |
+| `bottom_volume` | 20 日跌幅、当日量/前 5 日均量、异动前缩量比、收阳、收盘是否守住前 20 日低点、下影线、核心条件满足数 |
+| `shrink_pullback` | 是否完整多头排列、距 MA5/MA10、近 3 日/前 5 日量比 |
+| `volume_breakout` | 前 20 日高点、收盘相对阻力、量比、收盘在当日振幅位置 |
+
+日K不足所需根数时表格会标注可信度降低。计算结果同时写入报告快照 `skill_evidence`，便于复盘。
 
 ### 配置
 
@@ -1521,7 +1555,7 @@ P5 在 Web `/decision-signals` 页面筛选区下方展示当前 outcome engine 
 | `BACKTEST_ENABLED` | `true` | 是否在每日分析后自动运行回测 |
 | `BACKTEST_EVAL_WINDOW_DAYS` | `10` | 评估窗口（交易日数） |
 | `BACKTEST_MIN_AGE_DAYS` | `14` | 仅回测 N 天前的记录，避免数据不完整 |
-| `BACKTEST_ENGINE_VERSION` | `v1` | 引擎版本号，升级逻辑时用于区分结果 |
+| `BACKTEST_ENGINE_VERSION` | `v2` | 计分口径版本：`v2` 观望按空仓决策计分并记录沪深 300 超额收益与策略；`v1` 为旧口径 |
 | `BACKTEST_NEUTRAL_BAND_PCT` | `2.0` | 中性区间阈值（%），±2% 内视为震荡 |
 | `PAPER_TRADING_ENABLED` | `false` | 是否在报告保存后建立条件计划，并运行纸面模拟交易监控 |
 | `PAPER_TRADING_INTRADAY_ENABLED` | `false` | 是否在 schedule 模式中启用盘中实时行情轮询 |

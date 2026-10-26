@@ -502,5 +502,73 @@ class BacktestEngineTestCase(unittest.TestCase):
         )
 
 
+    def _wait_v2(self, closes):
+        cfg = EvaluationConfig(eval_window_days=3, neutral_band_pct=2.0, engine_version="v2")
+        bars = self._bars(date(2024, 1, 1), closes)
+        return BacktestEngine.evaluate_single(
+            operation_advice="观望", analysis_date=date(2024, 1, 1), start_price=100,
+            forward_bars=bars, stop_loss=None, take_profit=None, config=cfg,
+        )
+
+    def test_v2_wait_avoiding_material_decline_is_win(self):
+        res = self._wait_v2([98, 96, 95])
+        self.assertEqual(res["direction_expected"], "cash_wait")
+        self.assertEqual(res["position_recommendation"], "cash")
+        self.assertEqual(res["outcome"], "win")
+        self.assertTrue(res["direction_correct"])
+        self.assertEqual(res["simulated_return_pct"], 0.0)
+
+    def test_v2_wait_missing_material_rise_is_loss(self):
+        res = self._wait_v2([102, 104, 105])
+        self.assertEqual(res["outcome"], "loss")
+        self.assertFalse(res["direction_correct"])
+
+    def test_v2_wait_inside_band_is_neutral_and_excluded(self):
+        res = self._wait_v2([100.5, 99.5, 101])
+        self.assertEqual(res["outcome"], "neutral")
+        self.assertIsNone(res["direction_correct"])
+
+    def test_v1_wait_contract_unchanged(self):
+        cfg = EvaluationConfig(eval_window_days=3, neutral_band_pct=2.0, engine_version="v1")
+        res = BacktestEngine.evaluate_single(
+            operation_advice="观望", analysis_date=date(2024, 1, 1), start_price=100,
+            forward_bars=self._bars(date(2024, 1, 1), [98, 96, 95]),
+            stop_loss=None, take_profit=None, config=cfg,
+        )
+        self.assertEqual(res["direction_expected"], "flat")
+        self.assertEqual(res["outcome"], "loss")
+
+    def test_v2_does_not_change_buy_sell_hold(self):
+        for advice, closes, expected in (("买入", [102, 104, 105], "up"), ("卖出", [98, 96, 95], "down"), ("持有", [100, 101, 101], "not_down")):
+            cfg = EvaluationConfig(eval_window_days=3, neutral_band_pct=2.0, engine_version="v2")
+            res = BacktestEngine.evaluate_single(
+                operation_advice=advice, analysis_date=date(2024, 1, 1), start_price=100,
+                forward_bars=self._bars(date(2024, 1, 1), closes), stop_loss=None, take_profit=None, config=cfg,
+            )
+            self.assertEqual(res["direction_expected"], expected)
+            self.assertEqual(res["outcome"], "win")
+
+    def test_summary_benchmark_metrics_skip_rows_without_benchmark_and_group_by_skill(self):
+        from types import SimpleNamespace
+
+        def row(excess, skill, correct=True, bench=-2.0):
+            return SimpleNamespace(
+                eval_status="completed", position_recommendation="cash", outcome="win" if correct else "loss",
+                direction_correct=correct, stock_return_pct=(None if excess is None else bench + excess),
+                simulated_return_pct=0.0, hit_stop_loss=None, hit_take_profit=None, first_hit="not_applicable",
+                first_hit_trading_days=None, operation_advice="观望", excess_return_pct=excess,
+                benchmark_return_pct=None if excess is None else bench, skill_id=skill,
+            )
+
+        rows = [row(1.0, "bull_trend"), row(-3.0, "bull_trend", correct=False), row(None, None), row(2.0, "hot_theme")]
+        summary = BacktestEngine.compute_summary(results=rows, scope="overall", code=None, eval_window_days=10, engine_version="v2")
+        self.assertEqual(summary["benchmark_evaluable_count"], 3)
+        self.assertEqual(summary["avg_excess_return_pct"], 0.0)
+        self.assertEqual(summary["excess_positive_rate_pct"], 66.67)
+        self.assertEqual(summary["skill_breakdown"]["bull_trend"]["direction_accuracy_pct"], 50.0)
+        self.assertEqual(summary["skill_breakdown"]["(unrecorded)"]["benchmark_evaluable_count"], 0)
+        self.assertIsNone(summary["skill_breakdown"]["(unrecorded)"]["avg_excess_return_pct"])
+
+
 if __name__ == "__main__":
     unittest.main()

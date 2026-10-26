@@ -4644,19 +4644,20 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "BACKTEST_ENGINE_VERSION": {
         "title": "Backtest Engine Version",
-        "description": "Backtest engine version label.",
+        "description": "Backtest engine version. v2 scores watch/wait as a cash decision (avoiding a decline wins) and adds CSI 300 excess return; v1 keeps the legacy flat-band watch scoring.",
         "category": "backtest",
         "data_type": "string",
         "ui_control": "text",
         "is_sensitive": False,
         "is_required": False,
         "is_editable": True,
-        "default_value": "v1",
+        "default_value": "v2",
         "options": [],
         "validation": {},
         "display_order": 40,
         "help_key": "settings.backtest.BACKTEST_ENGINE_VERSION",
         "examples": [
+            "BACKTEST_ENGINE_VERSION=v2",
             "BACKTEST_ENGINE_VERSION=v1",
         ],
         "docs": [
@@ -5071,7 +5072,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     },
     "AGENT_SKILL_ROUTING": {
         "title": "Strategy Routing",
-        "description": "Strategy-skill selection mode. 'auto' detects market regime and picks relevant skills; 'manual' uses AGENT_SKILLS list only.",
+        "description": "Strategy-skill selection mode. 'auto' detects market regime and picks relevant skills (standard analysis routes one primary skill per stock: the stock's MA alignment picks the regime, candidates follow the project's market_regimes mapping, and skills whose entry premise the stock cannot meet are skipped; opportunity candidates use sector_hot; open paper positions keep their frozen entry skill); 'manual' uses AGENT_SKILLS list only.",
         "category": "agent",
         "data_type": "string",
         "ui_control": "select",

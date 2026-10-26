@@ -720,6 +720,13 @@ class BacktestResult(Base):
     holding_outcome = Column(String(16))  # win/loss/neutral
     holding_decision_return_pct = Column(Float)
 
+    # 同窗口基准（A 股为沪深 300）收益与超额收益；无基准数据时为空，不计入超额统计
+    benchmark_code = Column(String(16))
+    benchmark_return_pct = Column(Float)
+    excess_return_pct = Column(Float)
+    # 生成该报告时使用的主策略（skill）；旧报告为空
+    skill_id = Column(String(64))
+
     __table_args__ = (
         UniqueConstraint(
             'analysis_history_id',
@@ -2500,6 +2507,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_decision_signal_profile_schema()
             self._ensure_analysis_history_model_used_column()
             self._ensure_backtest_metric_columns()
+            self._ensure_backtest_benchmark_columns()
             self._ensure_paper_trading_observation_schema()
             self._ensure_paper_trading_capital_schema()
             self._ensure_paper_positions_multi_lot_schema()
@@ -2593,6 +2601,49 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             Base.metadata.create_all(self._engine, tables=[BoardObservation.__table__])
         except Exception as exc:
             logger.warning("board_observations schema ensure failed: %s", exc)
+
+    def _ensure_backtest_benchmark_columns(self) -> None:
+        """Idempotently add nullable benchmark/skill columns on SQLite and PostgreSQL.
+
+        ``create_all`` never alters existing tables, so live PostgreSQL databases
+        need an explicit additive migration.  All columns are nullable, so older
+        application images keep working against the migrated table.
+        """
+
+        if self._dialect_name not in {"sqlite", "postgresql"}:
+            return
+        columns = {
+            "benchmark_code": "VARCHAR(16)",
+            "benchmark_return_pct": "FLOAT" if self._is_sqlite_engine else "DOUBLE PRECISION",
+            "excess_return_pct": "FLOAT" if self._is_sqlite_engine else "DOUBLE PRECISION",
+            "skill_id": "VARCHAR(64)",
+        }
+        table_name = BacktestResult.__tablename__
+        inspector = inspect(self._engine)
+        if not inspector.has_table(table_name):
+            return
+        existing = {column["name"] for column in inspector.get_columns(table_name)}
+        for column_name, column_sql in columns.items():
+            if column_name in existing:
+                continue
+            if self._is_sqlite_engine:
+                try:
+                    with self._engine.begin() as connection:
+                        connection.exec_driver_sql(
+                            f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_sql}"
+                        )
+                except OperationalError as exc:
+                    if not self._is_sqlite_duplicate_column_error(exc, column_name):
+                        raise
+            else:
+                with self._engine.begin() as connection:
+                    connection.execute(
+                        text("SELECT pg_advisory_xact_lock(:lock_id)"),
+                        {"lock_id": POSTGRES_SCHEMA_ADVISORY_LOCK_ID},
+                    )
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column_name} {column_sql}"
+                    )
 
     def _ensure_backtest_metric_columns(self) -> None:
         """Idempotently add dual-metric columns to existing SQLite databases."""

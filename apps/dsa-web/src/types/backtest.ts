@@ -80,6 +80,10 @@ export interface BacktestResultItem {
   holdingDecisionCorrect?: boolean | null;
   holdingOutcome?: string | null;
   holdingDecisionReturnPct?: number | null;
+  benchmarkCode?: string | null;
+  benchmarkReturnPct?: number | null;
+  excessReturnPct?: number | null;
+  skillId?: string | null;
 }
 
 export interface BacktestResultsResponse {
@@ -127,6 +131,12 @@ export interface PerformanceMetrics {
   takeProfitTriggerRate?: number;
   ambiguousRate?: number;
   avgDaysToFirstHit?: number;
+
+  benchmarkEvaluableCount?: number;
+  avgBenchmarkReturnPct?: number | null;
+  avgExcessReturnPct?: number | null;
+  excessPositiveRatePct?: number | null;
+  skillBreakdown?: Record<string, unknown>;
 
   adviceBreakdown: Record<string, unknown>;
   diagnostics: Record<string, unknown>;

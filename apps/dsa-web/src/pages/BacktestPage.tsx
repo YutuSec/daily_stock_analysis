@@ -201,6 +201,13 @@ const PerformanceCard: React.FC<{ metrics: PerformanceMetrics; title: string; la
       <MetricRow label={text.winRate} value={pct(metrics.winRatePct)} accent />
       <MetricRow label={text.avgSimulatedReturn} value={pct(metrics.avgSimulatedReturnPct)} />
       <MetricRow label={text.avgStockReturn} value={pct(metrics.avgStockReturnPct)} />
+      {metrics.benchmarkEvaluableCount ? (
+        <>
+          <MetricRow label={language === 'zh' ? '同期沪深 300' : 'CSI 300 same window'} value={pct(metrics.avgBenchmarkReturnPct ?? undefined)} />
+          <MetricRow label={language === 'zh' ? '平均超额收益' : 'Avg excess return'} value={pct(metrics.avgExcessReturnPct ?? undefined)} accent />
+          <MetricRow label={language === 'zh' ? '跑赢基准比例' : 'Beat benchmark rate'} value={pct(metrics.excessPositiveRatePct ?? undefined)} />
+        </>
+      ) : null}
       <MetricRow label={text.stopLossTriggerRate} value={pct(metrics.stopLossTriggerRate)} />
       <MetricRow label={text.takeProfitTriggerRate} value={pct(metrics.takeProfitTriggerRate)} />
       <MetricRow label={text.avgDaysToFirstHit} value={metrics.avgDaysToFirstHit != null ? metrics.avgDaysToFirstHit.toFixed(1) : '--'} />
@@ -805,6 +812,11 @@ const BacktestPage: React.FC = () => {
                               }>
                                 {pct(row.actualReturnPct)}
                               </span>
+                              {row.excessReturnPct != null && (
+                                <span className="text-xs text-secondary-text">
+                                  {language === 'zh' ? '超额' : 'Excess'} {pct(row.excessReturnPct)}
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td className="backtest-table-cell">

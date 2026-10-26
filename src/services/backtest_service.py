@@ -64,7 +64,7 @@ class BacktestService:
         if min_age_days is None:
             min_age_days = getattr(config, "backtest_min_age_days", 14)
 
-        engine_version = getattr(config, "backtest_engine_version", "v1")
+        engine_version = getattr(config, "backtest_engine_version", "v2")
         neutral_band_pct = float(getattr(config, "backtest_neutral_band_pct", 2.0))
 
         eval_config = EvaluationConfig(
@@ -93,6 +93,7 @@ class BacktestService:
         touched_codes: set[str] = set()
 
         results_to_save: List[BacktestResult] = []
+        benchmark_cache: Dict[Tuple[date, date], Optional[float]] = {}
 
         for analysis in candidates:
             processed += 1
@@ -194,6 +195,11 @@ class BacktestService:
                         if len(forward_bars) >= int(eval_window_days):
                             break
 
+                window_end_date = (
+                    forward_bars[int(eval_window_days) - 1].date
+                    if len(forward_bars) >= int(eval_window_days)
+                    else None
+                )
                 evaluation = BacktestEngine.evaluate_single(
                     operation_advice=analysis.operation_advice,
                     analysis_date=start_daily.date,
@@ -214,6 +220,15 @@ class BacktestService:
                 )
 
                 status = evaluation.get("eval_status")
+                benchmark_fields: Dict[str, Any] = {}
+                if status == "completed" and window_end_date is not None:
+                    benchmark_fields = self._benchmark_for_window(
+                        code=analysis.code,
+                        start_date=start_daily.date,
+                        end_date=window_end_date,
+                        stock_return_pct=evaluation.get("stock_return_pct"),
+                        cache=benchmark_cache,
+                    )
                 if status == "insufficient_data":
                     insufficient += 1
                 elif status == "completed":
@@ -251,6 +266,8 @@ class BacktestService:
                         simulated_exit_price=evaluation.get("simulated_exit_price"),
                         simulated_exit_reason=evaluation.get("simulated_exit_reason"),
                         simulated_return_pct=evaluation.get("simulated_return_pct"),
+                        skill_id=self._extract_report_skill_id(analysis),
+                        **benchmark_fields,
                         **holding_evaluation,
                     )
                 )
@@ -340,6 +357,70 @@ class BacktestService:
             "message": diagnostics.get("message"),
             "diagnostics": diagnostics,
         }
+
+    BENCHMARK_CODE_BY_MARKET = {"cn": ("000300.SH", "SH000300", "SH.000300")}
+
+    def _benchmark_for_window(
+        self,
+        *,
+        code: Optional[str],
+        start_date: date,
+        end_date: date,
+        stock_return_pct: Optional[float],
+        cache: Dict[Tuple[date, date], Optional[float]],
+    ) -> Dict[str, Any]:
+        """Return benchmark/excess fields for the exact same start/end sessions.
+
+        Only exact-date index bars are used; a missing bar leaves the fields
+        empty rather than comparing against a different window.
+        """
+
+        from src.core.trading_calendar import get_market_for_stock
+
+        market = get_market_for_stock(str(code or ""))
+        variants = self.BENCHMARK_CODE_BY_MARKET.get(market or "")
+        if not variants:
+            return {}
+        key = (start_date, end_date)
+        if key not in cache:
+            cache[key] = None
+            start_close = end_close = None
+            for variant in variants:
+                start_bar = self.stock_repo.get_daily_on_date(code=variant, target_date=start_date)
+                end_bar = self.stock_repo.get_daily_on_date(code=variant, target_date=end_date)
+                if start_bar is not None and end_bar is not None:
+                    start_close, end_close = start_bar.close, end_bar.close
+                    break
+            try:
+                if start_close and end_close and float(start_close) > 0:
+                    cache[key] = (float(end_close) - float(start_close)) / float(start_close) * 100
+            except (TypeError, ValueError):
+                cache[key] = None
+        benchmark_return = cache[key]
+        if benchmark_return is None:
+            return {"benchmark_code": variants[0]}
+        if stock_return_pct is None:
+            return {"benchmark_code": variants[0], "benchmark_return_pct": benchmark_return}
+        return {
+            "benchmark_code": variants[0],
+            "benchmark_return_pct": benchmark_return,
+            "excess_return_pct": float(stock_return_pct) - benchmark_return,
+        }
+
+    @staticmethod
+    def _extract_report_skill_id(analysis: Any) -> Optional[str]:
+        """Read the primary skill frozen in the report snapshot; legacy reports return None."""
+
+        parsed = parse_json_field(getattr(analysis, "context_snapshot", None))
+        if not isinstance(parsed, dict):
+            return None
+        routing = parsed.get("skill_routing")
+        if isinstance(routing, dict) and routing.get("skill_id"):
+            return str(routing["skill_id"])[:64]
+        skills = parsed.get("skills")
+        if isinstance(skills, list) and skills and skills[0]:
+            return str(skills[0])[:64]
+        return None
 
     @staticmethod
     def _extract_frozen_actions(analysis: Any) -> Tuple[Optional[str], str, Optional[str]]:
@@ -703,7 +784,7 @@ class BacktestService:
         model_used: Optional[str] = None,
     ) -> Dict[str, Any]:
         config = get_config()
-        engine_version = str(getattr(config, "backtest_engine_version", "v1"))
+        engine_version = str(getattr(config, "backtest_engine_version", "v2"))
         code = self._normalize_code(code)
         model_used = self._normalize_model_filter(model_used)
 
@@ -782,7 +863,7 @@ class BacktestService:
         model_used: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         config = get_config()
-        engine_version = str(getattr(config, "backtest_engine_version", "v1"))
+        engine_version = str(getattr(config, "backtest_engine_version", "v2"))
         code = self._normalize_code(code)
         model_used = self._normalize_model_filter(model_used)
         lookup_code = OVERALL_SENTINEL_CODE if scope == "overall" else code
@@ -1186,8 +1267,26 @@ class BacktestService:
             holding_decision_accuracy_pct=summary_data.get("holding_decision_accuracy_pct"),
             avg_holding_decision_return_pct=summary_data.get("avg_holding_decision_return_pct"),
             advice_breakdown_json=json.dumps(summary_data.get("advice_breakdown") or {}, ensure_ascii=False),
-            diagnostics_json=json.dumps(summary_data.get("diagnostics") or {}, ensure_ascii=False),
+            # 基准/策略分组指标存进 diagnostics JSON，避免给 summary 表加列；读取时再展开到顶层。
+            diagnostics_json=json.dumps(
+                {
+                    **(summary_data.get("diagnostics") or {}),
+                    BacktestService._STORED_EXTRA_METRICS_KEY: {
+                        key: summary_data.get(key) for key in BacktestService._EXTRA_SUMMARY_KEYS
+                    },
+                },
+                ensure_ascii=False,
+            ),
         )
+
+    _STORED_EXTRA_METRICS_KEY = "extra_metrics"
+    _EXTRA_SUMMARY_KEYS = (
+        "benchmark_evaluable_count",
+        "avg_benchmark_return_pct",
+        "avg_excess_return_pct",
+        "excess_positive_rate_pct",
+        "skill_breakdown",
+    )
 
     @staticmethod
     def _result_to_dict(
@@ -1269,11 +1368,23 @@ class BacktestService:
             "holding_decision_correct": row.holding_decision_correct,
             "holding_outcome": row.holding_outcome,
             "holding_decision_return_pct": row.holding_decision_return_pct,
+            "benchmark_code": getattr(row, "benchmark_code", None),
+            "benchmark_return_pct": getattr(row, "benchmark_return_pct", None),
+            "excess_return_pct": getattr(row, "excess_return_pct", None),
+            "skill_id": getattr(row, "skill_id", None),
         }
 
     @staticmethod
     def _summary_to_dict(row: BacktestSummary) -> Dict[str, Any]:
+        diagnostics = json.loads(row.diagnostics_json) if row.diagnostics_json else {}
+        extra = diagnostics.pop(BacktestService._STORED_EXTRA_METRICS_KEY, None) if isinstance(diagnostics, dict) else None
+        extra = extra if isinstance(extra, dict) else {}
         return {
+            "benchmark_evaluable_count": int(extra.get("benchmark_evaluable_count") or 0),
+            "avg_benchmark_return_pct": extra.get("avg_benchmark_return_pct"),
+            "avg_excess_return_pct": extra.get("avg_excess_return_pct"),
+            "excess_positive_rate_pct": extra.get("excess_positive_rate_pct"),
+            "skill_breakdown": extra.get("skill_breakdown") or {},
             "scope": row.scope,
             "code": None if row.code == OVERALL_SENTINEL_CODE else row.code,
             "eval_window_days": row.eval_window_days,
@@ -1306,7 +1417,7 @@ class BacktestService:
             "ambiguous_rate": row.ambiguous_rate,
             "avg_days_to_first_hit": row.avg_days_to_first_hit,
             "advice_breakdown": json.loads(row.advice_breakdown_json) if row.advice_breakdown_json else {},
-            "diagnostics": json.loads(row.diagnostics_json) if row.diagnostics_json else {},
+            "diagnostics": diagnostics,
         }
 
     @staticmethod
