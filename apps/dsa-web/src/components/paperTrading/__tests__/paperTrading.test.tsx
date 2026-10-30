@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import type { PaperHolding, PaperPlan, PaperPosition, PaperRiskLock, PaperRiskSnapshot } from '../../../types/paperTrading';
-import { label } from '../labels';
+import { entryBandText, label } from '../labels';
 import { PaperAccountOverview, type CurrencyTotals } from '../PaperAccountOverview';
 import { PaperLotsTable } from '../PaperLotsTable';
 import { PaperNoTradeFacts } from '../PaperNoTradeFacts';
@@ -128,7 +128,23 @@ describe('label', () => {
   });
 });
 
+describe('entryBandText', () => {
+  it('formats two-sided, one-sided and missing bands', () => {
+    expect(entryBandText(6.8, 6.9)).toBe('6.80 – 6.90');
+    expect(entryBandText(7, null)).toBe('≥ 7.00');
+    expect(entryBandText(null, 5.5)).toBe('≤ 5.50');
+    expect(entryBandText(null, null)).toBe('—');
+  });
+});
+
 describe('PaperPlansTable', () => {
+  it('renders the entry band returned by the backend', () => {
+    const plans: PaperPlan[] = [{ ...basePlan, id: 9, entryLow: 6.8, entryHigh: 6.9 }];
+    render(<PaperPlansTable locale="zh" session={latestPlanSession(plans, plans.length)} />);
+    const row = screen.getByText('新奥股份').closest('tr') as HTMLElement;
+    expect(within(row).getByText('6.80 – 6.90')).toBeInTheDocument();
+  });
+
   it('shows only buy plans of the latest plan date until switched to all', () => {
     const plans: PaperPlan[] = [
       { ...basePlan, id: 1, executable: true, strategyThesisReason: 'accepted_entry_thesis' },

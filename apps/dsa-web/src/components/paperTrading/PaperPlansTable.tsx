@@ -3,7 +3,7 @@ import type { PaperPlan } from '../../types/paperTrading';
 import { Badge } from '../common/Badge';
 import { Card } from '../common/Card';
 import { EmptyState } from '../common/EmptyState';
-import { formatNumber, label, type LabelLocale } from './labels';
+import { entryBandText, formatNumber, label, type LabelLocale } from './labels';
 import { planAwaitingConfirmation, planIsBuyLike, planIsExecutable, planReasonText, type LatestPlanSession } from './paperFacts';
 
 /** 状态列：可执行 / 确认 k/n / 状态中文；原因列给出具体原因而不是统一话术。 */
@@ -105,7 +105,7 @@ export const PaperPlansTable: React.FC<Props> = ({ locale, session }) => {
                       <div className="text-xs text-secondary-text">{plan.stockCode} · {plan.sourceModel}</div>
                     </td>
                     <td>{label('action', plan.action, locale)}</td>
-                    <td>{plan.entryLow != null || plan.entryHigh != null ? `${formatNumber(plan.entryLow)} – ${formatNumber(plan.entryHigh)}` : '—'}</td>
+                    <td>{entryBandText(plan.entryLow, plan.entryHigh)}</td>
                     <td>{formatNumber(plan.effectiveStopLoss ?? plan.stopLoss)}</td>
                     <td>{formatNumber(plan.effectiveTargetPrice ?? plan.targetPrice)}</td>
                     <td>

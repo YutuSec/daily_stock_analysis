@@ -7140,7 +7140,58 @@ class PaperTradingService:
         )
         session.add(row)
         session.flush()
+        if result == "applied" and self.feishu_notify:
+            self._enqueue_risk_revision_dispatch(session, position=position, revision=row, source=source)
         return row
+
+    def _enqueue_risk_revision_dispatch(
+        self,
+        session,
+        *,
+        position: "PaperPosition",
+        revision: "PaperRiskRevision",
+        source: str,
+    ) -> Optional["PaperNotificationDispatch"]:
+        dispatch_key = f"paper-risk-revision:rev:{revision.id}:feishu"
+        existing = session.execute(select(PaperNotificationDispatch).where(
+            PaperNotificationDispatch.dispatch_key == dispatch_key
+        )).scalar_one_or_none()
+        if existing is not None:
+            return existing
+        source_label = {
+            "model_signal": "LLM报告修订",
+            "holding_risk_monitor": "持仓风控监控",
+        }.get(source, source)
+        stop_change = ""
+        if revision.old_stop_loss is not None and revision.applied_stop_loss is not None and revision.applied_stop_loss != revision.old_stop_loss:
+            stop_change = f"{revision.old_stop_loss:.4f} → {revision.applied_stop_loss:.4f}"
+        target_change = ""
+        if revision.old_target_price is not None and revision.applied_target_price is not None and revision.applied_target_price != revision.old_target_price:
+            target_change = f"{revision.old_target_price:.4f} → {revision.applied_target_price:.4f}"
+        content = (
+            "【持仓风控调整】仅纸面模拟\n"
+            f"来源: {source_label}\n"
+            f"模型: {position.source_model}\n"
+            f"股票: {getattr(position, 'stock_name', '') or ''} {position.stock_code}\n"
+            f"止损调整: {stop_change or '未变'}\n"
+            f"止盈调整: {target_change or '未变'}\n"
+            f"修订原因: {revision.reason}\n"
+            f"时间: {self._format_china_time(revision.evaluated_at) or '—'}"
+        )
+        status = "pending"
+        if not self._feishu_route_configured():
+            status = "unconfigured"
+        dispatch = PaperNotificationDispatch(
+            dispatch_key=dispatch_key,
+            event_id=None,
+            channel="feishu",
+            status=status,
+            attempt_count=0,
+            payload_json=self._json_dumps({"content": content, "revision_id": revision.id}),
+        )
+        session.add(dispatch)
+        session.flush()
+        return dispatch
 
     def _risk_revision_values_from_eligibility(self, eligibility: Mapping[str, Any]) -> Tuple[Optional[float], Optional[float]]:
         snapshot = eligibility.get("holding_snapshot") if isinstance(eligibility, Mapping) else None
@@ -9653,7 +9704,20 @@ class PaperTradingService:
                 "available": None,
             })
 
+        band_ceiling = high if high is not None else low
         for source, text in self._condition_texts(signal=signal, raw_report=raw_report):
+            out_of_scope = self._condition_outside_entry_scope(text, band_ceiling=band_ceiling)
+            if out_of_scope:
+                # Add-on / re-evaluation triggers (e.g. "突破7.00且量比>1.2可轻仓补充")
+                # describe a later step, not the initial band entry; gating the
+                # band fill on them makes the plan unexecutable inside its band.
+                descriptive.append({
+                    "source": source,
+                    "text": text,
+                    "reason": out_of_scope,
+                    "available": None,
+                })
+                continue
             parsed_rules, fully_parsed = self._parse_condition(text, source=source)
             rules.extend(parsed_rules)
             if not fully_parsed:
@@ -10343,6 +10407,25 @@ class PaperTradingService:
                 result.append(text)
         return result
 
+    _ADD_ON_CONDITION_PATTERN = re.compile(r"加仓|补仓|补充|加码|再加|追加|重新评估|再评估|scale\s*in|add\s+(?:on|to)", re.IGNORECASE)
+    _CONDITION_PRICE_PATTERN = re.compile(
+        r"(?:突破|站稳|站上|收复|上破|有效突破|break(?:s|out)?(?:\s+above)?|above|reclaim)\s*(?:至|到|前高|压力位?|阻力位?)?\s*(\d+(?:\.\d+)?)",
+        re.IGNORECASE,
+    )
+
+    def _condition_outside_entry_scope(self, text: str, *, band_ceiling: Optional[float]) -> Optional[str]:
+        """Return a reason when a watch condition is not about the initial band entry."""
+
+        compact = str(text or "")
+        if self._ADD_ON_CONDITION_PATTERN.search(compact):
+            return "add_on_condition_not_entry_rule"
+        if band_ceiling is not None:
+            for match in self._CONDITION_PRICE_PATTERN.finditer(compact):
+                level = self._safe_price(match.group(1))
+                if level is not None and level > float(band_ceiling) * 1.005:
+                    return "condition_price_above_entry_band"
+        return None
+
     def _condition_texts(self, *, signal, raw_report: Dict[str, Any]) -> List[Tuple[str, str]]:
         values: List[Tuple[str, str]] = []
         if signal is not None and signal.watch_conditions:
@@ -11027,7 +11110,7 @@ class PaperTradingService:
         style_settings = self._style_settings_for_plan(plan)
         domains = []
         domains.append(self._factor_conviction(plan))
-        domains.append(self._factor_momentum(price, quote, complete))
+        domains.append(self._factor_momentum(price, quote, complete, plan=plan))
         domains.append(self._factor_volume(quote, current, complete, mode="intraday"))
         domains.append(self._factor_trend(price, complete, style_settings=style_settings))
         domains.append(self._factor_breakout(price, quote, complete, current, style_settings=style_settings))
@@ -11045,22 +11128,44 @@ class PaperTradingService:
             "counts_for_entry": False,
         }
 
-    def _factor_momentum(self, price, quote, complete):
+    def _momentum_floor_pct(self, plan, pre_close) -> Tuple[float, str]:
+        """Lowest session change that still counts as non-exhausted momentum.
+
+        Default is 0% (no down day).  When the plan's whole entry band sits
+        below the prior close, any fill inside the band is by construction a
+        down day, so requiring ``change >= 0`` would make the plan impossible
+        to execute.  In that case the floor is the change implied by the band's
+        lower edge; falling below the band is still rejected by the price rule.
+        """
+
+        if plan is None or not self._positive_finite(pre_close):
+            return 0.0, "non_negative_session_change"
+        rules, _ = self._json_list(getattr(plan, "rules_json", None) or "[]")
+        entry_low, entry_high = self._plan_entry_bounds(rules)
+        if entry_high is None or entry_high >= float(pre_close):
+            return 0.0, "non_negative_session_change"
+        anchor = entry_low if entry_low is not None else entry_high
+        floor = (anchor / float(pre_close) - 1.0) * 100.0 - 0.01
+        return floor, "entry_band_below_prior_close"
+
+    def _factor_momentum(self, price, quote, complete, *, plan=None):
         change_pct = getattr(quote, "change_pct", None)
         pre_close = getattr(quote, "pre_close", None)
         if self._safe_float(pre_close) is None and complete:
             pre_close = complete[-1].get("close")
         parsed_change = self._safe_float(change_pct)
         available = parsed_change is not None or self._positive_finite(pre_close)
+        floor_pct, floor_basis = self._momentum_floor_pct(plan, pre_close)
         passed = False
         if parsed_change is not None:
-            passed = 0 <= parsed_change <= 8
+            passed = floor_pct <= parsed_change <= 8
         elif self._positive_finite(pre_close):
             change_pct = (price / float(pre_close) - 1.0) * 100.0
-            passed = 0 <= change_pct <= 8
+            passed = floor_pct <= change_pct <= 8
         return {
             "domain": "momentum", "available": available, "passed": bool(passed),
             "change_pct": change_pct, "pre_close": pre_close, "weight": FACTOR_WEIGHTS["momentum"],
+            "min_change_pct": round(floor_pct, 4), "min_change_basis": floor_basis,
         }
 
     def _factor_volume(self, quote, current, complete, *, mode: str):
@@ -11329,7 +11434,7 @@ class PaperTradingService:
             style_settings = self._style_settings_for_plan(plan)
             factors = [
                 self._factor_conviction(plan),
-                self._factor_momentum(float(current["close"]), None, complete),
+                self._factor_momentum(float(current["close"]), None, complete, plan=plan),
                 self._factor_volume(None, current, complete, mode="eod"),
                 self._factor_trend(float(current["close"]), complete, style_settings=style_settings),
                 self._factor_breakout(float(current["close"]), None, complete, current, style_settings=style_settings),
@@ -11621,6 +11726,9 @@ class PaperTradingService:
             if error:
                 result, reasons = "failed_closed", [error]
             else:
+                ratchet = self._holding_risk_ratchet(session, db_position, current, prior, eval_date)
+                evidence["holding_risk_ratchet"] = ratchet
+                session.flush()
                 hit_stop = db_position.stop_loss is not None and current["low"] <= db_position.stop_loss
                 model_risk_provenance = self._effective_model_risk_provenance(db_position)
                 target_revision = model_risk_provenance.get("target")
@@ -11920,6 +12028,132 @@ class PaperTradingService:
         if any(not self._bar_complete(bar) for bar in prior):
             return None, [], "incomplete_or_non_finite_prior_bar"
         return current, prior, None
+
+    @staticmethod
+    def _compute_atr_from_bars(
+        prior_bars: List[Dict[str, Any]],
+        current_bar: Dict[str, Any],
+        period: int = 14,
+    ) -> Optional[float]:
+        bars = sorted(prior_bars + [current_bar], key=lambda b: b.get("date") or date.min)
+        if len(bars) < 2:
+            return None
+        true_ranges = []
+        for i in range(1, len(bars)):
+            h, l, pc = float(bars[i]["high"]), float(bars[i]["low"]), float(bars[i - 1]["close"])
+            true_ranges.append(max(h - l, abs(h - pc), abs(l - pc)))
+        if not true_ranges:
+            return None
+        window = true_ranges[-period:] if len(true_ranges) >= period else true_ranges
+        atr = sum(window) / len(window)
+        return atr if atr > 0 else None
+
+    def _holding_risk_ratchet(
+        self,
+        session,
+        position: "PaperPosition",
+        current_bar: Dict[str, Any],
+        prior_bars: List[Dict[str, Any]],
+        eval_date: date,
+    ) -> Dict[str, Any]:
+        evidence: Dict[str, Any] = {"source": "holding_risk_monitor", "eval_date": eval_date.isoformat()}
+        opened_price = self._safe_price(getattr(position, "opened_price", None))
+        if opened_price is None:
+            evidence["skipped"] = "missing_opened_price"
+            return evidence
+        atr = self._compute_atr_from_bars(prior_bars, current_bar)
+        evidence["atr"] = atr
+        if atr is None:
+            evidence["skipped"] = "insufficient_bars_for_atr"
+            return evidence
+
+        highest_close = max(
+            (float(b["close"]) for b in prior_bars if b.get("date") and b["date"] > position.opened_on),
+            default=opened_price,
+        )
+        highest_close = max(highest_close, float(current_bar["close"]))
+        evidence["highest_close"] = highest_close
+        evidence["opened_price"] = opened_price
+
+        current_stop = self._safe_price(getattr(position, "stop_loss", None))
+        current_target = self._safe_price(getattr(position, "target_price", None))
+        current_close = float(current_bar["close"])
+        gain = highest_close - opened_price
+
+        proposed_stop = current_stop
+        stop_basis = None
+        if gain >= atr:
+            breakeven_stop = opened_price
+            atr_steps = int((gain - atr) / (0.5 * atr)) if atr > 0 else 0
+            trailing_stop = breakeven_stop + atr_steps * 0.5 * atr
+            candidate_stop = round(trailing_stop, 4)
+            if current_stop is None or candidate_stop > current_stop:
+                proposed_stop = candidate_stop
+                stop_basis = "breakeven_atr_ratchet"
+            evidence["breakeven_atr_ratchet"] = {
+                "gain_over_entry": round(gain, 4),
+                "atr": round(atr, 4),
+                "atr_steps": atr_steps,
+                "candidate_stop": candidate_stop,
+            }
+
+        proposed_target = current_target
+        target_basis = None
+        if current_target is not None and current_close >= current_target * 0.9:
+            ma5_values = [float(b["close"]) for b in prior_bars if b.get("date")][-5:]
+            ma20_values = [float(b["close"]) for b in prior_bars if b.get("date")][-20:]
+            ma5 = sum(ma5_values) / len(ma5_values) if len(ma5_values) >= 5 else None
+            ma20 = sum(ma20_values) / len(ma20_values) if len(ma20_values) >= 20 else None
+            prior_target_adjustments = session.execute(
+                select(func.count(PaperRiskRevision.id)).where(
+                    PaperRiskRevision.position_id == position.id,
+                    PaperRiskRevision.result == "applied",
+                    PaperRiskRevision.evidence_json.contains('"target_basis": "trend_intact_atr_extension"'),
+                )
+            ).scalar() or 0
+            if ma5 is not None and ma20 is not None and ma5 > ma20 and prior_target_adjustments < 2:
+                candidate_target = round(current_target + atr, 4)
+                proposed_target = candidate_target
+                target_basis = "trend_intact_atr_extension"
+                evidence["target_extension"] = {
+                    "ma5": round(ma5, 4),
+                    "ma20": round(ma20, 4),
+                    "old_target": current_target,
+                    "candidate_target": candidate_target,
+                    "adjustment_count": prior_target_adjustments,
+                }
+
+        evidence["proposed_stop"] = proposed_stop
+        evidence["proposed_target"] = proposed_target
+        evidence["stop_basis"] = stop_basis
+        evidence["target_basis"] = target_basis
+
+        if proposed_stop == current_stop and proposed_target == current_target:
+            evidence["result"] = "no_change"
+            return evidence
+
+        evaluated_at = self._market_local_naive_to_utc_naive(
+            getattr(position, "market", "cn"),
+            eval_date,
+            MARKET_REGULAR_CLOSE.get(getattr(position, "market", "cn"), time(15, 0)),
+        )
+        revision = self._record_risk_revision(
+            session,
+            position,
+            source_report_id=None,
+            decision_signal_id=None,
+            new_stop_loss=proposed_stop,
+            new_target_price=proposed_target,
+            evaluated_at=evaluated_at,
+            current_price=current_close,
+            source="holding_risk_monitor",
+        )
+        if revision is not None:
+            evidence["result"] = revision.result if hasattr(revision, "result") else "applied"
+            evidence["revision_id"] = revision.id if hasattr(revision, "id") else None
+        else:
+            evidence["result"] = "revision_returned_none"
+        return evidence
 
     @classmethod
     def _normalize_bar_inputs(cls, inputs):
@@ -15382,8 +15616,38 @@ class PaperTradingService:
         }
 
     @classmethod
+    def _plan_entry_bounds(cls, rules: Sequence[Any]) -> Tuple[Optional[float], Optional[float]]:
+        """Display entry band from the plan's price rules.
+
+        ``close_between`` gives both bounds, ``close_gte`` only a floor and
+        ``close_lte`` only a ceiling; a missing side stays ``None`` instead of
+        being collapsed onto the other bound.
+        """
+
+        lows: List[float] = []
+        highs: List[float] = []
+        for rule in rules or []:
+            if not isinstance(rule, Mapping):
+                continue
+            kind = rule.get("type")
+            if kind == "close_between":
+                low, high = cls._safe_price(rule.get("low")), cls._safe_price(rule.get("high"))
+            elif kind == "close_gte":
+                low, high = cls._safe_price(rule.get("value")), None
+            elif kind == "close_lte":
+                low, high = None, cls._safe_price(rule.get("value"))
+            else:
+                continue
+            if low is not None:
+                lows.append(low)
+            if high is not None:
+                highs.append(high)
+        return (min(lows) if lows else None, max(highs) if highs else None)
+
+    @classmethod
     def _serialize_plan(cls, row, *, market_regime_context=None):
         rules, _ = cls._json_list(row.rules_json)
+        entry_low, entry_high = cls._plan_entry_bounds(rules)
         descriptions, _ = cls._json_list(row.descriptive_conditions_json)
         style_evidence, _ = cls._json_object(getattr(row, "trading_style_settings_json", None) or "{}")
         exit_contract = None
@@ -15448,6 +15712,7 @@ class PaperTradingService:
             "decision_signal_id": row.decision_signal_id, "source_model": row.source_model,
             "market": row.market, "stock_code": row.stock_code, "stock_name": row.stock_name,
             "report_date": row.report_date.isoformat(), "action": row.action, "rules": rules,
+            "entry_low": entry_low, "entry_high": entry_high,
             "valid_for_date": row.valid_for_date.isoformat() if getattr(row, "valid_for_date", None) else None,
             "descriptive_conditions": descriptions, "stop_loss": row.stop_loss,
             "exit_leg_schema_version": exit_contract.get("schema_version") if exit_contract else None,

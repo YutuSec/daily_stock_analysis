@@ -246,6 +246,14 @@ export const formatNumber = (value?: number | null): string => (
   value == null || Number.isNaN(value) ? '—' : value.toFixed(2)
 );
 
+/** 入场区间：两端都有显示 low – high；只有下限显示 ≥ low，只有上限显示 ≤ high。 */
+export const entryBandText = (low?: number | null, high?: number | null): string => {
+  if (low != null && high != null) return `${formatNumber(low)} – ${formatNumber(high)}`;
+  if (low != null) return `≥ ${formatNumber(low)}`;
+  if (high != null) return `≤ ${formatNumber(high)}`;
+  return '—';
+};
+
 export const formatPercent = (value?: number | null): string => (
   value == null || Number.isNaN(value) ? '—' : `${value.toFixed(2)}%`
 );

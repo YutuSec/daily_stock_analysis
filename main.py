@@ -677,30 +677,52 @@ def _apply_watchlist_tiering(
     args: argparse.Namespace,
     stock_codes: List[str],
 ) -> List[str]:
-    """定时批次的自选分级；关闭、--force-run 或任何异常时保持原列表（fail-open）。"""
-    if (
-        not stock_codes
-        or not getattr(config, "watchlist_tiering_enabled", False)
-        or getattr(args, "force_run", False)
-    ):
+    """定时批次的自选分级 + 持仓注入。
+
+    无论分级是否启用，持仓/计划中但不在 STOCK_LIST 的股票都会注入分析列表。
+    """
+    if not stock_codes:
         return stock_codes
+    tiering_enabled = (
+        getattr(config, "watchlist_tiering_enabled", False)
+        and not getattr(args, "force_run", False)
+    )
     try:
-        from data_provider.base import DataFetcherManager
+        from data_provider.base import DataFetcherManager, normalize_stock_code
         from src.repositories.portfolio_repo import PortfolioRepository
-        from src.services.watchlist_tiering_service import select_scheduled_codes
+        from src.services.watchlist_tiering_service import (
+            _build_held_code_set,
+            select_scheduled_codes,
+        )
         from src.storage import get_db
 
         db = get_db()
-        result = select_scheduled_codes(
-            list(stock_codes),
-            config=config,
-            db=db,
-            fetcher_manager=DataFetcherManager(),
-            portfolio_repo=PortfolioRepository(db),
-        )
-        for code in result.skipped:
-            logger.info("自选分级跳过: %s（未到刷新间隔且无异动）", code)
-        return result.to_analyze
+        portfolio_repo = PortfolioRepository(db)
+
+        if tiering_enabled:
+            result = select_scheduled_codes(
+                list(stock_codes),
+                config=config,
+                db=db,
+                fetcher_manager=DataFetcherManager(),
+                portfolio_repo=portfolio_repo,
+            )
+            for code in result.skipped:
+                logger.info("自选分级跳过: %s（未到刷新间隔且无异动）", code)
+            analyzed = result.to_analyze
+        else:
+            analyzed = list(stock_codes)
+
+        existing_plain = {normalize_stock_code(c) for c in analyzed}
+        held_codes = _build_held_code_set(db=db, portfolio_repo=portfolio_repo)
+        injected = []
+        for plain in sorted(held_codes - existing_plain):
+            if plain:
+                injected.append(plain)
+        if injected:
+            logger.info("持仓/计划注入分析列表（不在 STOCK_LIST 中）: %s", injected)
+            analyzed.extend(injected)
+        return analyzed
     except Exception as exc:
         logger.warning("自选分级异常(fail-open，保持全量分析): %s", exc)
         return stock_codes

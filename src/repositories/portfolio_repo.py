@@ -136,8 +136,10 @@ class PortfolioRepository:
     @contextmanager
     def portfolio_write_session(self):
         session = self.db.get_session()
+        is_sqlite = getattr(self.db, '_is_sqlite_engine', False)
         try:
-            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            if is_sqlite:
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         except OperationalError as exc:
             session.close()
             if self._is_sqlite_locked_error(exc):
