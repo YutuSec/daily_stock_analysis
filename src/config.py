@@ -1080,6 +1080,9 @@ class Config:
     # 报告类推送总开关：false 时个股/大盘/合并报告不推送到静态渠道（报告仍保存）；
     # 模拟交易提醒走独立通道，不受影响。
     report_notify_enabled: bool = True
+    # 持仓操作提醒：持仓股票（真实或模拟）分析出加仓/减仓/清仓/风险警示时单独推送，
+    # 持有/观望不推送；走 alert 路由，不受 report_notify_enabled 影响。
+    holding_action_notify_enabled: bool = True
     # 通知路由策略（Issue #1200 P3）：留空表示该类型使用全部已配置渠道
     notification_report_channels: List[str] = field(default_factory=list)
     notification_alert_channels: List[str] = field(default_factory=list)
@@ -2115,6 +2118,14 @@ class Config:
             report_notify_enabled=parse_env_bool(
                 cls._resolve_env_value(
                     'REPORT_NOTIFY_ENABLED',
+                    default='true',
+                    prefer_env_file=True,
+                ),
+                True,
+            ),
+            holding_action_notify_enabled=parse_env_bool(
+                cls._resolve_env_value(
+                    'HOLDING_ACTION_NOTIFY_ENABLED',
                     default='true',
                     prefer_env_file=True,
                 ),

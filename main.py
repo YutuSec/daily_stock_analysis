@@ -27,7 +27,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from dotenv import dotenv_values
 from src.config import setup_env
@@ -672,17 +672,48 @@ def _save_reused_market_review_report(
         logger.warning("复用大盘上下文保存大盘复盘报告失败: %s", exc)
 
 
+def _order_held_codes_first(
+    analyzed: List[str],
+    original_codes: List[str],
+    held_codes: Set[str],
+    normalize: Callable[[str], str],
+) -> List[str]:
+    """持仓/计划股票排在最前，自选中已有的沿用原代码格式，同一股票只分析一次。"""
+    original_by_plain: Dict[str, str] = {}
+    for code in original_codes:
+        original_by_plain.setdefault(normalize(code), code)
+    held_first: List[str] = []
+    injected: List[str] = []
+    for plain in sorted(held_codes):
+        if plain in original_by_plain:
+            held_first.append(original_by_plain[plain])
+        else:
+            held_first.append(plain)
+            injected.append(plain)
+    if injected:
+        logger.info("持仓/计划注入分析列表（不在 STOCK_LIST 中）: %s", injected)
+    seen: Set[str] = set()
+    ordered: List[str] = []
+    for code in [*held_first, *analyzed]:
+        plain = normalize(code)
+        if plain in seen:
+            continue
+        seen.add(plain)
+        ordered.append(code)
+    return ordered
+
+
 def _apply_watchlist_tiering(
     config: Config,
     args: argparse.Namespace,
     stock_codes: List[str],
 ) -> List[str]:
-    """定时批次的自选分级 + 持仓注入。
+    """定时批次的自选分级 + 持仓优先。
 
-    无论分级是否启用，持仓/计划中但不在 STOCK_LIST 的股票都会注入分析列表。
+    无论分级是否启用，真实持仓、模拟持仓和 active 模拟计划的股票都排在最前面先分析；
+    其中已在 STOCK_LIST 的保留原代码格式且不重复分析，不在 STOCK_LIST 的追加注入。
     """
-    if not stock_codes:
-        return stock_codes
+    stock_codes = list(stock_codes or [])
     tiering_enabled = (
         getattr(config, "watchlist_tiering_enabled", False)
         and not getattr(args, "force_run", False)
@@ -699,7 +730,7 @@ def _apply_watchlist_tiering(
         db = get_db()
         portfolio_repo = PortfolioRepository(db)
 
-        if tiering_enabled:
+        if tiering_enabled and stock_codes:
             result = select_scheduled_codes(
                 list(stock_codes),
                 config=config,
@@ -713,16 +744,8 @@ def _apply_watchlist_tiering(
         else:
             analyzed = list(stock_codes)
 
-        existing_plain = {normalize_stock_code(c) for c in analyzed}
-        held_codes = _build_held_code_set(db=db, portfolio_repo=portfolio_repo)
-        injected = []
-        for plain in sorted(held_codes - existing_plain):
-            if plain:
-                injected.append(plain)
-        if injected:
-            logger.info("持仓/计划注入分析列表（不在 STOCK_LIST 中）: %s", injected)
-            analyzed.extend(injected)
-        return analyzed
+        held_codes = {c for c in _build_held_code_set(db=db, portfolio_repo=portfolio_repo) if c}
+        return _order_held_codes_first(analyzed, stock_codes, held_codes, normalize_stock_code)
     except Exception as exc:
         logger.warning("自选分级异常(fail-open，保持全量分析): %s", exc)
         return stock_codes

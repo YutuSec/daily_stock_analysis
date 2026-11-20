@@ -11,6 +11,7 @@ A股自选股智能分析系统 - 核心分析流水线
 4. 提供股票分析的核心功能
 """
 
+import json
 import logging
 import math
 import re
@@ -525,7 +526,11 @@ class StockAnalysisPipeline:
         """
         stock_name = code
         try:
-            portfolio_context = self._effective_portfolio_context_for_stock(code)
+            # 报告提示词看“模拟账本 + 真实持仓”；决策信号与模拟交易只看模拟账本。
+            paper_portfolio_context = self._effective_portfolio_context_for_stock(code)
+            portfolio_context = self._with_real_portfolio_holding(code, paper_portfolio_context)
+            prior_verdicts = [] if self._is_research_only_analysis() else self._prior_verdicts_for_stock(code)
+            holding_stop_floor = self._holding_stop_floor(code, portfolio_context, prior_verdicts)
             raw_selection_context = getattr(self, "selection_context", None)
             selection_context = (
                 dict(raw_selection_context)
@@ -533,7 +538,7 @@ class StockAnalysisPipeline:
                 else None
             )
             market = get_market_for_stock(normalize_stock_code(code))
-            paper_trading_style_context = self._frozen_entry_style_context(portfolio_context) or (
+            paper_trading_style_context = self._frozen_entry_style_context(paper_portfolio_context) or (
                 self._paper_trading_style_context(code, market=market)
             )
             market_phase_context = build_market_phase_context(
@@ -710,7 +715,7 @@ class StockAnalysisPipeline:
                     stock_name=stock_name,
                     trend_result=trend_result,
                     selection_context=selection_context,
-                    portfolio_context=portfolio_context,
+                    portfolio_context=paper_portfolio_context,
                 )
                 skill_evidence = self._compute_routed_skill_evidence(
                     code=code,
@@ -738,6 +743,9 @@ class StockAnalysisPipeline:
                     market_phase_summary=market_phase_summary,
                     daily_market_context=daily_market_context,
                     portfolio_context=portfolio_context,
+                    signal_portfolio_context=paper_portfolio_context,
+                    prior_verdicts=prior_verdicts,
+                    holding_stop_floor=holding_stop_floor,
                     selection_context=selection_context,
                     market_structure_context=market_structure_context,
                     paper_trading_style_context=paper_trading_style_context,
@@ -861,6 +869,10 @@ class StockAnalysisPipeline:
                 enhanced_context["skill_routing"] = dict(skill_routing)
             if not use_agent and skill_evidence is not None:
                 enhanced_context["skill_evidence"] = skill_evidence
+            if prior_verdicts:
+                enhanced_context["prior_verdicts"] = prior_verdicts
+            if holding_stop_floor:
+                enhanced_context["holding_stop_floor"] = holding_stop_floor["stop_loss"]
 
             # Step 7: 调用 AI 分析（传入增强的上下文和新闻）
             (
@@ -999,6 +1011,7 @@ class StockAnalysisPipeline:
                     report_type=report_type.value,
                     previous_operation_advice=action_source_advice,
                 )
+                self._apply_holding_stop_ratchet(result, portfolio_context, prior_verdicts, holding_stop_floor)
 
             # Step 8: 仅成功报告进入分析历史；失败/降级尝试写 analysis_attempts。
             if result and result.success:
@@ -1042,7 +1055,7 @@ class StockAnalysisPipeline:
                             source_report_id=saved_history_id,
                             report_type=report_type.value,
                             context_snapshot=context_snapshot,
-                            portfolio_context=portfolio_context,
+                            portfolio_context=paper_portfolio_context,
                         )
                     self._record_analysis_attempt(
                         query_id=query_id,
@@ -1548,6 +1561,9 @@ class StockAnalysisPipeline:
         market_phase_summary: Optional[Dict[str, Any]] = None,
         daily_market_context: Optional[DailyMarketContext] = None,
         portfolio_context: Optional[Dict[str, Any]] = None,
+        signal_portfolio_context: Any = ...,
+        prior_verdicts: Optional[List[Dict[str, Any]]] = None,
+        holding_stop_floor: Optional[Dict[str, Any]] = None,
         selection_context: Optional[Dict[str, Any]] = None,
         market_structure_context: Optional[Dict[str, Any]] = None,
         paper_trading_style_context: Optional[Dict[str, Any]] = None,
@@ -1555,7 +1571,12 @@ class StockAnalysisPipeline:
     ) -> Optional[AnalysisResult]:
         """
         使用 Agent 模式分析单只股票。
+
+        ``portfolio_context`` 供提示词与报告持仓状态使用（可含真实持仓）；
+        ``signal_portfolio_context`` 仅供决策信号/模拟交易，未传时沿用 ``portfolio_context``。
         """
+        if signal_portfolio_context is ...:
+            signal_portfolio_context = portfolio_context
         try:
             from src.agent.factory import build_agent_executor
             report_language = normalize_report_language(getattr(self.config, "report_language", "zh"))
@@ -1580,6 +1601,8 @@ class StockAnalysisPipeline:
             }
             if isinstance(portfolio_context, dict):
                 initial_context["portfolio_context"] = dict(portfolio_context)
+            if prior_verdicts:
+                initial_context["prior_verdicts"] = list(prior_verdicts)
             if isinstance(selection_context, dict):
                 initial_context["selection_context"] = dict(selection_context)
             if self.analysis_skills is not None:
@@ -1814,6 +1837,7 @@ class StockAnalysisPipeline:
                     report_type=report_type.value,
                     previous_operation_advice=action_source_advice,
                 )
+                self._apply_holding_stop_ratchet(result, portfolio_context, prior_verdicts or [], holding_stop_floor)
 
             resolved_stock_name = result.name if result and result.name else stock_name
 
@@ -1884,7 +1908,7 @@ class StockAnalysisPipeline:
                             source_report_id=saved_history_id,
                             report_type=report_type.value,
                             context_snapshot=agent_context_snapshot,
-                            portfolio_context=portfolio_context,
+                            portfolio_context=signal_portfolio_context,
                         )
                     latest_diagnostic_snapshot = current_diagnostic_snapshot()
                     if latest_diagnostic_snapshot is not None:
@@ -2477,7 +2501,11 @@ class StockAnalysisPipeline:
         result: AnalysisResult,
         portfolio_context: Optional[Dict[str, Any]],
     ) -> None:
-        """Persist only the report-time holding state, never account details."""
+        """Persist only the report-time holding state, never account details.
+
+        A runtime-only ``holding_notify_context`` (not serialized) keeps the
+        quantity/cost needed by the holding-action Feishu reminder.
+        """
 
         state = "unknown"
         if isinstance(portfolio_context, dict):
@@ -2488,6 +2516,19 @@ class StockAnalysisPipeline:
             except (TypeError, ValueError):
                 pass
         result.holding_state = state
+        if state == "holding" and isinstance(portfolio_context, dict):
+            real = portfolio_context.get("real_portfolio_holding")
+            setattr(result, "holding_notify_context", {
+                "source": portfolio_context.get("source"),
+                "quantity": portfolio_context.get("quantity"),
+                "avg_cost": portfolio_context.get("avg_cost"),
+                "real_quantity": real.get("quantity") if isinstance(real, dict) else None,
+                "paper_quantity": (
+                    portfolio_context.get("paper_quantity")
+                    if isinstance(real, dict)
+                    else portfolio_context.get("quantity")
+                ),
+            })
 
     @staticmethod
     def _agent_dashboard_value(
@@ -3115,6 +3156,254 @@ class StockAnalysisPipeline:
                     }
             return portfolio_context
         return self._paper_portfolio_context_for_stock(code)
+
+    # 真实持仓覆盖进提示词时，丢弃描述模拟账户资金的字段，避免把模拟现金当成真实资金。
+    _PAPER_ACCOUNT_SIZING_KEYS = (
+        "cash",
+        "book_equity",
+        "exposure",
+        "total_exposure_pct",
+        "symbol_concentration_pct",
+        "asset_exposure_effective_cap_pct",
+        "asset_exposure_remaining_capacity",
+        "sizing_context",
+    )
+
+    def _real_portfolio_holding_for_stock(self, code: str) -> Optional[Dict[str, Any]]:
+        """Aggregate the user's manually recorded (real) holdings for one stock."""
+
+        try:
+            from src.repositories.portfolio_repo import PortfolioRepository
+
+            positions = PortfolioRepository(self.db).list_cached_open_positions()
+        except Exception as exc:
+            logger.warning("Real portfolio holding unavailable: stock=%s error=%s", code, exc)
+            return None
+        target = normalize_stock_code(code)
+        matches = [
+            item for item in positions
+            if normalize_stock_code(str(item.get("symbol") or "")) == target
+        ]
+        if not matches:
+            return None
+        quantity = sum(float(item.get("quantity") or 0.0) for item in matches)
+        if quantity <= 0:
+            return None
+        total_cost = sum(float(item.get("total_cost") or 0.0) for item in matches)
+        open_dates = [item.get("earliest_open_date") for item in matches if item.get("earliest_open_date")]
+        return {
+            "quantity": quantity,
+            "avg_cost": round(total_cost / quantity, 4) if total_cost > 0 else None,
+            "total_cost": total_cost,
+            "unrealized_pnl_base": sum(float(item.get("unrealized_pnl_base") or 0.0) for item in matches),
+            "account_count": len({item.get("account_id") for item in matches}),
+            "currency": matches[0].get("currency"),
+            "holding_since": min(open_dates).isoformat() if open_dates else None,
+        }
+
+    def _with_real_portfolio_holding(
+        self,
+        code: str,
+        paper_context: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Overlay real holdings onto the prompt context; paper context stays untouched.
+
+        Only the report prompt and the frozen report holding state use the result.
+        Decision signals and paper trading keep reading ``paper_context`` so a
+        manual holding never makes the paper ledger believe it already holds.
+        """
+
+        if self._is_research_only_analysis():
+            return paper_context
+        if isinstance(paper_context, dict) and paper_context.get("source") not in (None, "paper_trading"):
+            # Explicit portfolio context (e.g. manual "analyze this position") already wins.
+            return paper_context
+        real = self._real_portfolio_holding_for_stock(code)
+        if real is None:
+            return paper_context
+        merged = dict(paper_context) if isinstance(paper_context, dict) else {}
+        paper_quantity = merged.get("quantity")
+        for key in self._PAPER_ACCOUNT_SIZING_KEYS:
+            merged.pop(key, None)
+        merged.update({
+            "source": "portfolio",
+            "holding_state": "holding",
+            "quantity": real["quantity"],
+            "avg_cost": real["avg_cost"],
+            "total_cost": real["total_cost"],
+            "unrealized_pnl_base": real["unrealized_pnl_base"],
+            "currency": real.get("currency") or merged.get("currency"),
+            "real_portfolio_holding": real,
+            "paper_quantity": paper_quantity,
+            "holding_since": real.get("holding_since") or merged.get("earliest_opened_on"),
+        })
+        return merged
+
+    PRIOR_VERDICT_LIMIT = 5
+
+    def _prior_verdicts_for_stock(
+        self,
+        code: str,
+        *,
+        before: Optional[datetime] = None,
+        limit: Optional[int] = PRIOR_VERDICT_LIMIT,
+        since: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """同模型历史研判（新→旧）。默认最近几次用于提示词；limit=None + since 用于持仓期止损棘轮。"""
+
+        try:
+            from src.storage import AnalysisHistory
+            from sqlalchemy import select as sa_select, desc as sa_desc, or_ as sa_or
+
+            target = normalize_stock_code(code)
+            digits = re.sub(r"\D", "", target) or target
+            model = str(getattr(self.config, "litellm_model", "") or "").strip()
+            with self.db.get_session() as session:
+                query = (
+                    sa_select(AnalysisHistory)
+                    .where(
+                        AnalysisHistory.code.like(f"%{digits}%"),
+                        sa_or(AnalysisHistory.report_type.is_(None), AnalysisHistory.report_type != "market_review"),
+                    )
+                    .order_by(sa_desc(AnalysisHistory.created_at), sa_desc(AnalysisHistory.id))
+                )
+                if limit is not None:
+                    query = query.limit(limit * 6)
+                if since:
+                    query = query.where(AnalysisHistory.created_at >= datetime.fromisoformat(str(since)[:10]))
+                if model:
+                    query = query.where(AnalysisHistory.model_used == model)
+                if before is not None:
+                    query = query.where(AnalysisHistory.created_at < before)
+                rows = session.execute(query).scalars().all()
+                verdicts: List[Dict[str, Any]] = []
+                for row in rows:
+                    if normalize_stock_code(str(row.code or "")) != target:
+                        continue
+                    try:
+                        raw = json.loads(row.raw_result) if isinstance(row.raw_result, str) else (row.raw_result or {})
+                    except (TypeError, ValueError):
+                        raw = {}
+                    holding = (raw.get("position_actions") or {}).get("holding") or {}
+                    dashboard = raw.get("dashboard") or {}
+                    core = dashboard.get("core_conclusion") if isinstance(dashboard, dict) else None
+                    verdicts.append({
+                        "report_id": row.id,
+                        "created_at": row.created_at.isoformat(timespec="minutes") if row.created_at else None,
+                        "action": raw.get("action") or row.operation_advice,
+                        "action_label": row.operation_advice,
+                        "score": row.sentiment_score,
+                        "trend": row.trend_prediction,
+                        "holding_state": raw.get("holding_state"),
+                        "holding_action": holding.get("action") if isinstance(holding, dict) else None,
+                        "holding_stop_loss": self._positive_price(holding.get("stop_loss")) if isinstance(holding, dict) else None,
+                        "holding_target_price": self._positive_price(holding.get("target_price")) if isinstance(holding, dict) else None,
+                        "stop_loss": self._positive_price(row.stop_loss),
+                        "take_profit": self._positive_price(row.take_profit),
+                        "one_sentence": (core.get("one_sentence") if isinstance(core, dict) else None) or "",
+                        "holding_advice": str(holding.get("advice") or "")[:160] if isinstance(holding, dict) else "",
+                    })
+                    if limit is not None and len(verdicts) >= limit:
+                        break
+                return verdicts
+        except Exception as exc:
+            logger.warning("Prior verdicts unavailable: stock=%s error=%s", code, exc)
+            return []
+
+    @staticmethod
+    def _positive_price(value: Any) -> Optional[float]:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) and number > 0 else None
+
+    @classmethod
+    def _effective_holding_stop(
+        cls,
+        prior_verdicts: List[Dict[str, Any]],
+        holding_since: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """持仓期间历次报告给出的最高止损：止损只升不降的基准。"""
+
+        best: Optional[Dict[str, Any]] = None
+        for verdict in prior_verdicts or []:
+            if verdict.get("holding_state") != "holding":
+                continue
+            created = str(verdict.get("created_at") or "")
+            if holding_since and created[:10] < str(holding_since)[:10]:
+                continue
+            stop = cls._positive_price(verdict.get("holding_stop_loss"))
+            if stop is not None and (best is None or stop > best["stop_loss"]):
+                best = {"stop_loss": stop, "report_id": verdict.get("report_id"), "created_at": created}
+        return best
+
+    @staticmethod
+    def _holding_since(portfolio_context: Optional[Dict[str, Any]]) -> Optional[str]:
+        if not isinstance(portfolio_context, dict):
+            return None
+        value = portfolio_context.get("holding_since") or portfolio_context.get("earliest_opened_on")
+        return str(value)[:10] if value else None
+
+    def _holding_stop_floor(
+        self,
+        code: str,
+        portfolio_context: Optional[Dict[str, Any]],
+        prior_verdicts: List[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """整个持仓期间（而非仅最近几次）报告给过的最高止损。"""
+
+        if not isinstance(portfolio_context, dict) or portfolio_context.get("holding_state") != "holding":
+            return None
+        since = self._holding_since(portfolio_context)
+        verdicts = self._prior_verdicts_for_stock(code, limit=None, since=since) if since else []
+        return self._effective_holding_stop(verdicts or prior_verdicts, since)
+
+    def _apply_holding_stop_ratchet(
+        self,
+        result: AnalysisResult,
+        portfolio_context: Optional[Dict[str, Any]],
+        prior_verdicts: List[Dict[str, Any]],
+        effective_stop: Any = ...,
+    ) -> None:
+        """持仓止损只升不降：新报告下调止损时保留原止损并标记为风险提醒；收盘跌破有效止损单独提醒。"""
+
+        if getattr(result, "holding_state", None) != "holding" or not isinstance(portfolio_context, dict):
+            return
+        effective = (
+            self._effective_holding_stop(prior_verdicts, self._holding_since(portfolio_context))
+            if effective_stop is ...
+            else effective_stop
+        )
+        position_actions = getattr(result, "position_actions", None)
+        holding = position_actions.get("holding") if isinstance(position_actions, dict) else None
+        proposed = self._positive_price(holding.get("stop_loss")) if isinstance(holding, dict) else None
+        flags: List[Dict[str, Any]] = []
+        ratchet: Dict[str, Any] = {
+            "policy": "holding_stop_never_lowered",
+            "effective_stop_loss": effective["stop_loss"] if effective else None,
+            "effective_source_report_id": effective["report_id"] if effective else None,
+            "proposed_stop_loss": proposed,
+            "applied_stop_loss": proposed,
+        }
+        if effective and isinstance(holding, dict) and (proposed is None or proposed < effective["stop_loss"]):
+            holding["stop_loss"] = effective["stop_loss"]
+            ratchet["applied_stop_loss"] = effective["stop_loss"]
+            if proposed is not None:
+                flags.append({
+                    "kind": "stop_lowering_rejected",
+                    "proposed_stop_loss": proposed,
+                    "kept_stop_loss": effective["stop_loss"],
+                })
+        current_price = self._positive_price(getattr(result, "current_price", None))
+        applied = self._positive_price(ratchet["applied_stop_loss"])
+        if current_price is not None and applied is not None and current_price <= applied:
+            flags.append({"kind": "stop_breached", "current_price": current_price, "stop_loss": applied})
+        ratchet["flags"] = flags
+        dashboard = getattr(result, "dashboard", None)
+        if isinstance(dashboard, dict):
+            dashboard["holding_stop_ratchet"] = ratchet
+        setattr(result, "holding_risk_flags", flags)
 
     def _paper_portfolio_context_for_stock(self, code: str) -> Optional[Dict[str, Any]]:
         """Use the current model's paper ledger as scheduled holding context."""
@@ -3851,6 +4140,8 @@ class StockAnalysisPipeline:
                                 report_type=report_type,
                                 fallback_code=code,
                             )
+                        if send_notification and not dry_run:
+                            self._send_holding_action_notification(result, fallback_code=code)
                     elif result and not result.success:
                         logger.warning(
                             f"[{code}] 分析结果标记为失败，不计入汇总: "
@@ -3911,6 +4202,98 @@ class StockAnalysisPipeline:
                 self._send_notifications(results, report_type)
         
         return results
+
+    # 持仓股票只有这些动作才推送；持有(hold)/观望(watch)不推送。
+    HOLDING_NOTIFY_ACTIONS = {"add", "buy", "reduce", "sell", "avoid", "alert"}
+
+    def _build_holding_action_message(self, result: AnalysisResult, fallback_code: Optional[str] = None) -> Optional[str]:
+        holding = getattr(result, "holding_notify_context", None)
+        if getattr(result, "holding_state", None) != "holding" or not isinstance(holding, dict):
+            return None
+        action = str(getattr(result, "action", "") or "").strip().lower()
+        flags = [f for f in (getattr(result, "holding_risk_flags", None) or []) if isinstance(f, dict)]
+        if action not in self.HOLDING_NOTIFY_ACTIONS and not flags:
+            return None
+        code = getattr(result, "code", None) or fallback_code or "unknown"
+        name = getattr(result, "name", None) or ""
+        branch = (getattr(result, "position_actions", None) or {}).get("holding") or {}
+        if not isinstance(branch, dict):
+            branch = {}
+        dashboard = getattr(result, "dashboard", None) or {}
+        core = dashboard.get("core_conclusion") if isinstance(dashboard, dict) else None
+        one_sentence = core.get("one_sentence") if isinstance(core, dict) else None
+
+        def _fmt(value: Any) -> str:
+            try:
+                return f"{float(value):.3f}"
+            except (TypeError, ValueError):
+                return "—"
+
+        holding_parts = []
+        if holding.get("real_quantity"):
+            holding_parts.append(f"真实 {holding.get('real_quantity'):g} 股")
+        if holding.get("paper_quantity"):
+            holding_parts.append(f"模拟 {holding.get('paper_quantity'):g} 股")
+        lines = [
+            "【持仓风险提醒】" if any(f.get("kind") == "stop_breached" for f in flags) else "【持仓操作提醒】",
+            f"股票: {name} {code}",
+            f"建议: {getattr(result, 'action_label', None) or action}",
+            f"持仓: {' / '.join(holding_parts) or '—'}，成本 {_fmt(holding.get('avg_cost'))}",
+            f"现价: {_fmt(getattr(result, 'current_price', None))}",
+        ]
+        if branch.get("stop_loss") or branch.get("target_price"):
+            lines.append(f"止损/止盈: {_fmt(branch.get('stop_loss'))} / {_fmt(branch.get('target_price'))}")
+        for flag in flags:
+            if flag.get("kind") == "stop_breached":
+                lines.append(
+                    f"⚠️ 收盘价 {_fmt(flag.get('current_price'))} 已跌破有效止损 {_fmt(flag.get('stop_loss'))}，按纪律应减仓/离场"
+                )
+            elif flag.get("kind") == "stop_lowering_rejected":
+                lines.append(
+                    f"⚠️ 模型想把止损从 {_fmt(flag.get('kept_stop_loss'))} 下调到 {_fmt(flag.get('proposed_stop_loss'))}，"
+                    "已按“止损只升不降”保留原止损"
+                )
+        advice = branch.get("advice") or one_sentence
+        if advice:
+            lines.append(f"说明: {advice}")
+        model = getattr(result, "model_used", None)
+        if model:
+            lines.append(f"模型: {model}")
+        return "\n".join(lines)
+
+    def _send_holding_action_notification(
+        self,
+        result: AnalysisResult,
+        fallback_code: Optional[str] = None,
+    ) -> bool:
+        """持仓股票出现操作建议（加仓/减仓/清仓/回避/风险）时单独推送，走 alert 路由。"""
+        if getattr(getattr(self, "config", None), "holding_action_notify_enabled", True) is False:
+            return False
+        try:
+            content = self._build_holding_action_message(result, fallback_code)
+            if not content or not self.notifier.is_available():
+                return False
+            code = getattr(result, "code", None) or fallback_code or "unknown"
+            action = str(getattr(result, "action", "") or "").lower()
+            model = getattr(result, "model_used", None) or ""
+            day = datetime.now().strftime("%Y%m%d")
+            flag_kinds = "+".join(sorted(
+                str(f.get("kind")) for f in (getattr(result, "holding_risk_flags", None) or []) if isinstance(f, dict)
+            ))
+            key = f"holding_action:{code}:{action}:{flag_kinds}:{model}:{day}"
+            sent = self.notifier.send(
+                content,
+                email_stock_codes=[code],
+                route_type="alert",
+                severity="warning",
+                dedup_key=key,
+                cooldown_key=key,
+            )
+            logger.info("[%s] 持仓操作提醒%s: action=%s", code, "已推送" if sent else "推送失败", action)
+            return bool(sent)
+        except Exception as exc:
+            logger.warning("持仓操作提醒发送异常: %s", exc)
+            return False
 
     def _send_single_stock_notification(
         self,

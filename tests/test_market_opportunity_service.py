@@ -399,6 +399,39 @@ def test_candidate_presort_pool_does_not_starve_high_score_later_theme():
     assert [item["primary_theme_key"] for item in selected[:3]] == ["concept:B", "concept:B", "concept:B"]
 
 
+def test_pending_second_confirmation_candidate_takes_analysis_budget_first():
+    # 600863 had its first buy confirmation yesterday; a full budget of higher
+    # scores must not push it out, or the two-session confirmation breaks.
+    service = MarketOpportunityService(
+        config=_service_config(
+            market_opportunity_max_total_candidates=3,
+            market_opportunity_max_candidates_per_theme=3,
+        )
+    )
+    policy = service._policy()
+    candidates = [
+        {"candidate_key": f"cn:sh:60000{idx}", "stock_code": f"60000{idx}", "status": "selected",
+         "score": 99 - idx, "primary_theme_key": "A", "rejection_reasons": []}
+        for idx in range(3)
+    ] + [
+        {"candidate_key": "cn:sh:600863", "stock_code": "600863", "status": "selected",
+         "score": 80, "primary_theme_key": "A", "rejection_reasons": []},
+    ]
+
+    baseline = service._rank_and_cap_candidates(candidates, policy=policy, regime="normal")
+    assert "600863" not in {item["stock_code"] for item in baseline if item["status"] == "selected"}
+
+    ranked = service._rank_and_cap_candidates(
+        candidates, policy=policy, regime="normal", pending_confirmation={"600863"},
+    )
+    selected = [item for item in ranked if item["status"] == "selected"]
+    assert len(selected) == 3
+    assert "600863" in {item["stock_code"] for item in selected}
+    bumped = next(item for item in ranked if item["stock_code"] == "600002")
+    assert bumped["status"] == "observing"
+    assert "analysis_candidate_budget" in bumped["rejection_reasons"]
+
+
 def test_candidate_presort_keeps_other_themes_available_after_per_theme_cap():
     service = MarketOpportunityService(
         config=_service_config(

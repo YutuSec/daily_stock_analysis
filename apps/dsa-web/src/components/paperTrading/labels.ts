@@ -254,6 +254,20 @@ export const entryBandText = (low?: number | null, high?: number | null): string
   return '—';
 };
 
+/** 手动持仓同步：模型盈亏从同步价起算，原成本只作对照。 */
+export const portfolioSyncText = (
+  sync: { importPrice?: number | null; userCostBasis?: number | null; pnlBaseline?: string | null } | null | undefined,
+  locale: LabelLocale,
+): string => {
+  if (!sync) return locale === 'zh' ? '同步信息缺失' : 'Sync details missing';
+  if (sync.pnlBaseline !== 'import_market_price') {
+    return locale === 'zh' ? '旧版同步：按原成本开仓' : 'Legacy sync: opened at cost basis';
+  }
+  return locale === 'zh'
+    ? `同步价 ${formatNumber(sync.importPrice)}（模型盈亏起点）· 原成本 ${formatNumber(sync.userCostBasis)}`
+    : `Synced at ${formatNumber(sync.importPrice)} (model P&L baseline) · your cost ${formatNumber(sync.userCostBasis)}`;
+};
+
 export const formatPercent = (value?: number | null): string => (
   value == null || Number.isNaN(value) ? '—' : `${value.toFixed(2)}%`
 );

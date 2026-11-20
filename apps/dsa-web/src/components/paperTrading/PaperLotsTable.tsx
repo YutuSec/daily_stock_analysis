@@ -2,7 +2,7 @@ import type { PaperHolding, PaperPosition } from '../../types/paperTrading';
 import { Badge } from '../common/Badge';
 import { Card } from '../common/Card';
 import { EmptyState } from '../common/EmptyState';
-import { formatMoney, formatNumber, formatPercent, label, type LabelLocale } from './labels';
+import { formatMoney, formatNumber, formatPercent, label, portfolioSyncText, type LabelLocale } from './labels';
 
 /** 批次成本口径：优先剩余成本，其次分配资金，最后按开仓价 × 数量。 */
 const lotCostBasis = (lot: PaperPosition): number | null => {
@@ -66,9 +66,13 @@ export const PaperLotsTable: React.FC<Props> = ({
 
   const sourceCell = (lot: PaperPosition) => {
     const sourceKind = lot.sourceKind ?? null;
+    const synced = lot.syncOrigin === 'portfolio_import';
     return (
       <td>
-        <Badge variant={sourceKind === 'market_opportunity' ? 'info' : 'default'}>{label('source', sourceKind, locale)}</Badge>
+        {synced
+          ? <Badge variant="warning">{locale === 'zh' ? '手动持仓同步' : 'Synced from portfolio'}</Badge>
+          : <Badge variant={sourceKind === 'market_opportunity' ? 'info' : 'default'}>{label('source', sourceKind, locale)}</Badge>}
+        {synced ? <div className="mt-1 text-xs text-secondary-text">{portfolioSyncText(lot.portfolioSync, locale)}</div> : null}
         {lot.tradingStyle ? <div className="mt-1 text-xs text-secondary-text">{label('style', lot.tradingStyle, locale)}</div> : null}
         {lot.entrySkillId ? <div className="mt-1 text-xs text-secondary-text">{locale === 'zh' ? '买入策略：' : 'Entry skill: '}{label('skill', lot.entrySkillId, locale)}</div> : null}
       </td>

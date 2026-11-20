@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from sqlalchemy import select
 
 from src.config import Config
@@ -31,6 +32,17 @@ from src.storage import (
     StockDaily,
 )
 from tests.report_intent_helpers import add_report_execution_intent
+
+
+@pytest.fixture(autouse=True)
+def _offline_import_mark_price():
+    """Portfolio imports open at the sync-time market price; keep these style tests offline."""
+    with patch.object(
+        PaperTradingService,
+        "_portfolio_import_mark_price",
+        return_value={"price": 100.0, "source": "stock_daily_close", "observed_at": "2026-08-01"},
+    ):
+        yield
 
 
 def _isolated_db(tmp_path):
@@ -307,10 +319,16 @@ def test_setup_policy_blocks_trend_continuation_without_momentum_in_eod_and_intr
     intraday_factors = service._intraday_factor_domains(plan, 100.5, quote, prior)
     intraday = service._setup_confirmation_policy(plan, intraday_factors, mode="intraday")
 
+    # The plan band (96-100) sits below the prior close (101): a down-day fill is a
+    # pullback, so it must show pullback confirmation instead of relaxed momentum.
+    for result in (eod["setup_confirmation_policy"], intraday):
+        assert result["passed"] is False
+        assert result["setup_policy_override"] == "trend_continuation_band_below_prior_close_as_pullback"
+        assert any(
+            reason.startswith("setup_alternative_confirmation_not_passed")
+            for reason in result["reasons"]
+        )
     assert eod["passed"] is False
-    assert "setup_required_domain_not_passed:momentum" in eod["reasons"]
-    assert intraday["passed"] is False
-    assert "setup_required_domain_not_passed:momentum" in intraday["reasons"]
 
 
 def test_setup_policy_respects_configured_minimum_factor_domains():

@@ -51,6 +51,7 @@ from src.storage import (
     MARKET_OPPORTUNITY_RESEARCH_REVIEW_RUN_KEY_PREFIX,
     MarketOpportunityAnalysisJob,
     MarketOpportunityRun,
+    PaperStrategyThesis,
     REPORT_EXECUTION_INTENT_PAPER_CANDIDATE,
     REPORT_EXECUTION_INTENT_RESEARCH_ONLY,
     REPORT_EXECUTION_POLICY_VERSION,
@@ -968,7 +969,12 @@ class MarketOpportunityService:
             regime=regime_name,
         )
         observation_health = self._observation_health(observation, theme_rows, candidate_rows)
-        candidate_rows = self._rank_and_cap_candidates(candidate_rows, policy=policy, regime=regime_name)
+        candidate_rows = self._rank_and_cap_candidates(
+            candidate_rows,
+            policy=policy,
+            regime=regime_name,
+            pending_confirmation=self._pending_confirmation_codes(market=market, trade_date=trade_date),
+        )
         selected_candidate_count = sum(1 for item in candidate_rows if item.get("status") == "selected")
         red_light_trial = (
             self._red_light_trial_state(
@@ -3383,7 +3389,49 @@ class MarketOpportunityService:
             cursor += timedelta(days=1)
         return cursor
 
-    def _rank_and_cap_candidates(self, candidates: List[Dict[str, Any]], *, policy: OpportunityPolicy, regime: str) -> List[Dict[str, Any]]:
+    def _pending_confirmation_codes(self, *, market: str, trade_date: date) -> set:
+        """待第二次确认的股票：上一交易日已确认一次买入，今天不分析确认链就会断。"""
+
+        codes: set = set()
+        try:
+            with self.db.session_scope() as session:
+                rows = session.query(PaperStrategyThesis).filter(
+                    PaperStrategyThesis.market == market,
+                    PaperStrategyThesis.state == "candidate",
+                    PaperStrategyThesis.action_bucket == "bullish",
+                ).all()
+                for row in rows:
+                    try:
+                        evidence = json.loads(row.evidence_json or "{}")
+                    except (TypeError, ValueError):
+                        continue
+                    dates = sorted(str(item) for item in (evidence.get("confirmation_session_dates") or []))
+                    if not dates:
+                        continue
+                    try:
+                        last = date.fromisoformat(dates[-1][:10])
+                    except ValueError:
+                        continue
+                    # 相邻交易日，或中间隔了最多 2 个交易日（可能是名额不足顺延，能否衔接由模拟账本复核）。
+                    cursor = last
+                    for _ in range(3):
+                        cursor = self._next_trading_day(market, cursor)
+                        if cursor >= trade_date:
+                            break
+                    if last < trade_date and cursor == trade_date:
+                        codes.add(str(row.stock_code))
+        except Exception as exc:  # 取不到就按原排序，不影响机会池
+            logger.warning("机会池: 读取待确认候选失败(fail-open): %s", exc)
+        return codes
+
+    def _rank_and_cap_candidates(
+        self,
+        candidates: List[Dict[str, Any]],
+        *,
+        policy: OpportunityPolicy,
+        regime: str,
+        pending_confirmation: Optional[set] = None,
+    ) -> List[Dict[str, Any]]:
         # Freeze both decisions on the same dated sample before any future bars
         # are visible.  Old thresholds and caps remain independent of new ones.
         legacy_allowed = set()
@@ -3397,8 +3445,11 @@ class MarketOpportunityService:
                 legacy_counts[theme] = legacy_counts.get(theme, 0) + 1
         allowed = set()
         counts: Dict[str, int] = {}
+        pending = pending_confirmation or set()
         ranked = sorted(candidates, key=lambda row: (-float(row.get("score") or 0), row["candidate_key"]))
-        for item in ranked:
+        # 待第二次确认的候选先占分析名额（仍受总数/题材上限约束），避免确认链因名额被挤掉而中断。
+        budget_order = sorted(ranked, key=lambda row: str(row.get("stock_code") or "") not in pending)
+        for item in budget_order:
             if item.get("status") != "selected":
                 continue
             theme = str(item.get("primary_theme_key") or "")

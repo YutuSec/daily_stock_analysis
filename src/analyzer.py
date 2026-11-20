@@ -5599,7 +5599,57 @@ class GeminiAnalyzer:
                 model_used=attempted_model,
                 report_language=report_language,
             )
-    
+
+    @staticmethod
+    def _format_prior_verdicts_section(prior_verdicts: Any, portfolio_context: Any, *, holding_stop_floor: Any = None) -> str:
+        """最近几次同模型研判：让本次结论与历史保持可解释的连续性。"""
+
+        if not isinstance(prior_verdicts, list) or not prior_verdicts:
+            return ""
+
+        def cell(value: Any) -> str:
+            text = "—" if value in (None, "") else str(value)
+            return text.replace("|", "/").replace("\n", " ")[:120]
+
+        rows = []
+        for item in prior_verdicts:
+            if not isinstance(item, dict):
+                continue
+            rows.append(
+                f"| {cell(item.get('created_at'))} | {cell(item.get('action_label') or item.get('action'))} "
+                f"| {cell(item.get('score'))} | {cell(item.get('trend'))} "
+                f"| {cell(item.get('holding_action'))} | {cell(item.get('holding_stop_loss'))} "
+                f"| {cell(item.get('holding_target_price'))} | {cell(item.get('one_sentence') or item.get('holding_advice'))} |"
+            )
+        if not rows:
+            return ""
+        holding = isinstance(portfolio_context, dict) and portfolio_context.get("holding_state") == "holding"
+        stops = [
+            float(item["holding_stop_loss"])
+            for item in prior_verdicts
+            if isinstance(item, dict) and item.get("holding_state") == "holding" and item.get("holding_stop_loss")
+        ]
+        floor = _safe_float(holding_stop_floor, default=math.nan)
+        if math.isfinite(floor) and floor > 0:
+            stops.append(floor)
+        stop_rule = ""
+        if holding and stops:
+            stop_rule = (
+                f"\n- 持仓止损只升不降：此前持仓期间最高止损为 {max(stops)}；`position_actions.holding.stop_loss` 不得低于该值。"
+                "若你认为原止损已不合理，应给出减仓/卖出或风险警示，而不是下调止损。"
+            )
+        return f"""
+## 🧭 近期研判记录（同模型，新→旧，必须用于结论连续性）
+| 时间 | 结论 | 评分 | 趋势 | 持仓建议 | 持仓止损 | 持仓目标 | 一句话 |
+|------|------|------|------|----------|----------|----------|--------|
+{chr(10).join(rows)}
+
+> 连续性契约：
+- 先对照上一次结论，明确本次是“延续 / 增强 / 减弱 / 失效 / 反转”，并在核心结论或分析摘要中写明。
+- 结论方向改变（如持有↔减仓、买入↔观望）必须给出新的证据（价格结构、量能、资金、消息），不得只因单日小幅波动来回切换。
+- 若此前已触发过减仓/止损条件而当前价格仍在条件之下，不得在无新证据时改回持有。{stop_rule}
+"""
+
     def _format_prompt(
         self, 
         context: Dict[str, Any], 
@@ -6052,6 +6102,12 @@ class GeminiAnalyzer:
 **一致性约束**：
 {chr(10).join('- ' + note for note in consistency_notes)}
 """
+
+        prompt += self._format_prior_verdicts_section(
+            context.get("prior_verdicts"),
+            context.get("portfolio_context"),
+            holding_stop_floor=context.get("holding_stop_floor"),
+        )
 
         # 路由策略的专用数据（仅非默认策略；默认 bull_trend 提示词保持不变）
         skill_evidence = context.get('skill_evidence')

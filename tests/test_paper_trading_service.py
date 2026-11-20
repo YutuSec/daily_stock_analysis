@@ -4121,6 +4121,65 @@ def test_intraday_breakout_requires_current_price_not_only_day_high(isolated_db)
     assert "rule_not_met:close_above_prior_high" in observation["evidence"]["reasons"]
 
 
+def test_sync_portfolio_reductions_mirrors_real_sells_into_imported_paper_lot(isolated_db):
+    """Real sells after an import reduce/close the paper lot at the user's own price, once."""
+    _source(isolated_db, report_code="600519.SH", signal_code="600519", model="model-a")
+    portfolio = PortfolioService()
+    account = portfolio.create_account(name="cn", broker="manual", market="cn", base_currency="CNY")
+    portfolio.record_cash_ledger(account_id=account["id"], event_date=date(2026, 8, 1), direction="in", amount=100000)
+    portfolio.record_trade(account_id=account["id"], symbol="SH600519", trade_date=date(2026, 8, 2),
+                           side="buy", quantity=300, price=100, market="cn", currency="CNY")
+    portfolio.get_portfolio_snapshot(account_id=account["id"], as_of=date(2026, 8, 3), include_realtime=False)
+    position_id = _portfolio_position_id_for(isolated_db, account_id=account["id"])
+    service = _single_confirmation_service(initial_capital=50000)
+    with isolated_db.session_scope() as session:
+        session.add(StockDaily(code="600519.SH", date=date(2026, 8, 3), open=91.0, high=92.0, low=89.0,
+                               close=90.0, volume=1000000, data_source="sync-mark-test|vol=shares"))
+    no_quote = SimpleNamespace(get_realtime_quote=lambda *args, **kwargs: None)
+    after_close = datetime(2026, 8, 3, 8, 0, tzinfo=timezone.utc)
+    with patch("src.services.paper_trading_service.validate_analysis_models", return_value=["model-a"]):
+        service.sync_portfolio_position_to_paper(
+            portfolio_position_id=position_id, source_models=["model-a"], trade_date=date(2026, 8, 3),
+            idempotency_key="sync-a", fetcher_manager=no_quote, current_time=after_close,
+        )
+
+    # Same-day partial sell: T+1 must not block a mirror of a real execution.
+    portfolio.record_trade(account_id=account["id"], symbol="SH600519", trade_date=date(2026, 8, 3),
+                           side="sell", quantity=100, price=95, fee=5, market="cn", currency="CNY")
+    first = service.sync_portfolio_reductions_to_paper(trade_date=date(2026, 8, 3))
+    assert first["created"] is True
+    item = first["items"][0]
+    assert item["result"] == "reduced"
+    assert item["reduced_quantity"] == 100
+    assert item["price"] == 95.0
+    assert item["price_source"] == "portfolio_sell_trades"
+    assert item["realized_pnl"] == pytest.approx(100 * (95 - 90) - 5)
+    assert service.sync_portfolio_reductions_to_paper(trade_date=date(2026, 8, 3))["created"] is False
+
+    # Sell the rest the next day: the lot closes, and the earlier sell is not double-counted.
+    portfolio.record_trade(account_id=account["id"], symbol="SH600519", trade_date=date(2026, 8, 4),
+                           side="sell", quantity=200, price=88, fee=4, market="cn", currency="CNY")
+    second = service.sync_portfolio_reductions_to_paper(trade_date=date(2026, 8, 4))
+    item = second["items"][0]
+    assert item["result"] == "closed"
+    assert item["reduced_quantity"] == 200
+    assert item["price"] == 88.0
+    assert item["fees"] == pytest.approx(4.0)
+    with isolated_db.get_session() as session:
+        paper_position = session.execute(select(PaperPosition)).scalar_one()
+        assert paper_position.status == "closed"
+        assert paper_position.quantity == 0
+        assert paper_position.close_reason == "portfolio_sync_reduce"
+        assert paper_position.realized_pnl == pytest.approx(495 + 200 * (88 - 90) - 4)
+        events = session.query(PaperTradeEvent).filter_by(reason="portfolio_sync_reduce").order_by(PaperTradeEvent.id).all()
+        assert [e.event_type for e in events] == ["reduce", "close"]
+        assert all(len(e.fill_evidence_grade) <= 32 for e in events)
+        paper_account = session.execute(select(PaperCapitalAccount)).scalar_one()
+        assert paper_account.exposure == pytest.approx(0.0)
+        assert paper_account.open_position_count == 0
+    assert service.sync_portfolio_reductions_to_paper(trade_date=date(2026, 8, 4))["items"] == []
+
+
 def test_sync_portfolio_position_to_selected_paper_model_is_idempotent(isolated_db):
     _source(isolated_db, report_code="600519.SH", signal_code="600519", model="model-a")
     portfolio = PortfolioService()
@@ -4139,6 +4198,15 @@ def test_sync_portfolio_position_to_selected_paper_model_is_idempotent(isolated_
     portfolio.get_portfolio_snapshot(account_id=account["id"], as_of=date(2026, 8, 3), include_realtime=False)
     position_id = _portfolio_position_id_for(isolated_db, account_id=account["id"])
     service = _single_confirmation_service(initial_capital=50000)
+    # User bought at 100; the market closed at 90 on the sync day.  The model is
+    # only accountable from the sync moment, so the paper lot must open at 90.
+    with isolated_db.session_scope() as session:
+        session.add(StockDaily(
+            code="600519.SH", date=date(2026, 8, 3), open=91.0, high=92.0, low=89.0,
+            close=90.0, volume=1000000, data_source="sync-mark-test|vol=shares",
+        ))
+    no_quote = SimpleNamespace(get_realtime_quote=lambda *args, **kwargs: None)
+    after_close = datetime(2026, 8, 3, 8, 0, tzinfo=timezone.utc)
 
     with patch("src.services.paper_trading_service.validate_analysis_models", return_value=["model-a"]):
         result = service.sync_portfolio_position_to_paper(
@@ -4146,12 +4214,16 @@ def test_sync_portfolio_position_to_selected_paper_model_is_idempotent(isolated_
             source_models=["model-a"],
             trade_date=date(2026, 8, 3),
             idempotency_key="sync-a",
+            fetcher_manager=no_quote,
+            current_time=after_close,
         )
         retry = service.sync_portfolio_position_to_paper(
             portfolio_position_id=position_id,
             source_models=["model-a"],
             trade_date=date(2026, 8, 3),
             idempotency_key="sync-a",
+            fetcher_manager=no_quote,
+            current_time=after_close,
         )
 
     assert result["created"] is True
@@ -4173,12 +4245,91 @@ def test_sync_portfolio_position_to_selected_paper_model_is_idempotent(isolated_
         assert paper_position.sync_status == "synced_from_portfolio"
         assert paper_position.source_portfolio_position_id == position_id
         assert paper_position.quantity == 200
+        assert paper_position.opened_price == 90.0
+        assert paper_position.remaining_cost == 18000.0
         link = session.execute(select(PaperSyncLink)).scalar_one()
         assert link.portfolio_position_id == position_id
         assert link.paper_position_id == paper_position.id
-        assert session.query(PaperTradeEvent).filter_by(reason="portfolio_import").count() == 1
+        assert link.price == 90.0
+        link_details = json.loads(link.details_json)
+        assert link_details["user_cost_basis"] == 100.0
+        assert link_details["import_price_source"] == "stock_daily_close"
+        assert link_details["pnl_baseline"] == "import_market_price"
+        import_event = session.query(PaperTradeEvent).filter_by(reason="portfolio_import").one()
+        # PostgreSQL enforces String(32); SQLite does not, so check the length explicitly.
+        assert len(import_event.fill_evidence_grade) <= 32
+        assert import_event.fill_evidence_grade == "import_stock_daily_close"
         paper_account = session.execute(select(PaperCapitalAccount)).scalar_one()
-        assert paper_account.cash == 30000
+        assert paper_account.cash == 32000
+
+
+def _seed_portfolio_holding(isolated_db, *, cost=100.0, quantity=200):
+    portfolio = PortfolioService()
+    account = portfolio.create_account(name="cn", broker="manual", market="cn", base_currency="CNY")
+    portfolio.record_cash_ledger(account_id=account["id"], event_date=date(2026, 8, 1), direction="in", amount=100000)
+    portfolio.record_trade(
+        account_id=account["id"], symbol="SH600519", trade_date=date(2026, 8, 2), side="buy",
+        quantity=quantity, price=cost, market="cn", currency="CNY",
+    )
+    portfolio.get_portfolio_snapshot(account_id=account["id"], as_of=date(2026, 8, 3), include_realtime=False)
+    return _portfolio_position_id_for(isolated_db, account_id=account["id"])
+
+
+def test_sync_portfolio_position_rejects_without_market_mark_instead_of_cost_basis(isolated_db):
+    _source(isolated_db, report_code="600519.SH", signal_code="600519", model="model-a")
+    position_id = _seed_portfolio_holding(isolated_db)
+    service = _single_confirmation_service(initial_capital=50000)
+    no_quote = SimpleNamespace(get_realtime_quote=lambda *args, **kwargs: None)
+
+    with patch("src.services.paper_trading_service.validate_analysis_models", return_value=["model-a"]):
+        with pytest.raises(ValueError, match="no reliable market price"):
+            service.sync_portfolio_position_to_paper(
+                portfolio_position_id=position_id,
+                source_models=["model-a"],
+                trade_date=date(2026, 8, 3),
+                idempotency_key="sync-no-mark",
+                fetcher_manager=no_quote,
+                current_time=datetime(2026, 8, 3, 8, 0, tzinfo=timezone.utc),
+            )
+    with isolated_db.get_session() as session:
+        assert session.execute(select(PaperPosition)).first() is None
+
+
+def test_sync_portfolio_position_drops_report_stop_that_would_fire_immediately(isolated_db):
+    _source(isolated_db, report_code="600519.SH", signal_code="600519", model="model-a")
+    position_id = _seed_portfolio_holding(isolated_db)
+    with isolated_db.session_scope() as session:
+        report = session.execute(
+            select(AnalysisHistory).order_by(AnalysisHistory.id.desc()).limit(1)
+        ).scalar_one()
+        report.stop_loss = 95.0
+        report.take_profit = 88.0
+    service = _single_confirmation_service(initial_capital=50000)
+
+    with patch("src.services.paper_trading_service.validate_analysis_models", return_value=["model-a"]), \
+         patch.object(
+             PaperTradingService,
+             "_portfolio_import_mark_price",
+             return_value={"price": 90.0, "source": "realtime_quote", "observed_at": "2026-08-03T06:00:00+00:00"},
+         ):
+        result = service.sync_portfolio_position_to_paper(
+            portfolio_position_id=position_id,
+            source_models=["model-a"],
+            trade_date=date(2026, 8, 3),
+            idempotency_key="sync-drop-stop",
+        )
+
+    assert result["created"] is True
+    with isolated_db.get_session() as session:
+        paper_position = session.execute(select(PaperPosition)).scalar_one()
+        assert paper_position.opened_price == 90.0
+        assert paper_position.stop_loss is None
+        assert paper_position.target_price is None
+        details = json.loads(session.execute(select(PaperSyncLink)).scalar_one().details_json)
+        assert set(details["risk_notes"]) == {
+            "report_stop_not_below_import_price",
+            "report_target_not_above_import_price",
+        }
 
 
 def test_analysis_context_includes_empty_account_capital_without_holding(isolated_db):
@@ -5574,6 +5725,36 @@ def test_fill_allocation_uses_single_order_min_commission_with_cent_residual(iso
         details = [json.loads(event.details_json) for event in events]
         assert [item["allocated_fill"]["allocation_index"] for item in details] == [1, 2]
         assert details[-1]["allocated_fill"]["fees"] == pytest.approx(10.0)
+
+
+def test_applied_risk_revision_with_feishu_on_commits_and_queues_reminder(isolated_db):
+    """Regression: the reminder used to insert a dispatch row with a NULL event_id and roll back the revision."""
+    from src.services import paper_trading_service as pts
+
+    pts._DIRECT_FEISHU_QUEUE.clear()
+    _plan_id, position_id = _seed_open_paper_lot(isolated_db, opened_on=date(2026, 8, 9), stock_code="600519")
+    service = _single_confirmation_service(feishu_notify=True)
+    with isolated_db.session_scope() as session:
+        position = session.get(PaperPosition, position_id)
+        applied = service._record_risk_revision(
+            session,
+            position,
+            source_report_id=position.source_report_id,
+            decision_signal_id=position.decision_signal_id,
+            new_stop_loss=96.0,
+            new_target_price=132.0,
+            evaluated_at=datetime(2026, 8, 10, 7, 0),
+            current_price=100.0,
+            source="holding_risk_monitor",
+        )
+        assert applied.result == "applied"
+    with isolated_db.get_session() as session:
+        assert session.get(PaperPosition, position_id).stop_loss == pytest.approx(96.0)
+        assert session.query(PaperNotificationDispatch).count() == 0
+    queued = list(pts._DIRECT_FEISHU_QUEUE.values())
+    pts._DIRECT_FEISHU_QUEUE.clear()
+    assert len(queued) == 1
+    assert "持仓风控调整" in queued[0] and "持仓风控监控" in queued[0]
 
 
 def test_risk_revision_ledger_covers_applied_rejected_and_noop_cases(isolated_db):

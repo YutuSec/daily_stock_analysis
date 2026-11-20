@@ -301,6 +301,57 @@ def test_gap_without_verified_red_light_deferral_still_resets(ledger, case):
     assert result["evidence"]["red_light_deferred_bridge_sessions"] == []
 
 
+def _seed_budget_skip(db, day, *, status="observing", reasons=("analysis_candidate_budget",)):
+    from src.storage import MarketOpportunityCandidate, MarketOpportunityRun
+    with db.session_scope() as session:
+        anchor = AnalysisHistory(code="market", name="大盘", report_type="market", model_used="m",
+                                 created_at=datetime.combine(day, datetime.min.time()).replace(hour=20),
+                                 raw_result="{}")
+        session.add(anchor)
+        session.flush()
+        run = MarketOpportunityRun(run_key=f"cn:{day.isoformat()}", market="cn", trade_date=day,
+                                   source_report_id=anchor.id)
+        session.add(run)
+        session.flush()
+        session.add(MarketOpportunityCandidate(
+            run_id=run.id, candidate_key="cn:sz:002714", market="cn", exchange="sz",
+            stock_code="002714", symbol="002714.SZ", status=status,
+            rejection_reasons_json=json.dumps(list(reasons)), as_of=day,
+        ))
+
+
+def test_budget_skipped_session_does_not_break_two_session_confirmation(ledger):
+    # 华能蒙电 case: confirmed once, next session the opportunity pool was full and
+    # the stock was only observed (never analysed); the day after it is bought again.
+    service = PaperTradingService(repo=PaperTradingRepository(ledger))
+    first = adjudicate(ledger, service, date(2026, 9, 7))
+    assert first["confirmation_count"] == 1
+    _seed_budget_skip(ledger, date(2026, 9, 8))
+    second = adjudicate(ledger, service, date(2026, 9, 9))
+    assert second["plan_authorized"] and second["confirmation_count"] == 2
+    assert second["evidence"]["budget_skipped_bridge_sessions"] == ["2026-09-08"]
+    assert second["evidence"]["red_light_deferred_bridge_sessions"] == []
+
+
+@pytest.mark.parametrize("case", ["no_record", "not_budget", "analysed", "too_long"])
+def test_gap_without_verified_budget_skip_still_resets(ledger, case):
+    service = PaperTradingService(repo=PaperTradingRepository(ledger))
+    adjudicate(ledger, service, date(2026, 9, 7))
+    gap = [date(2026, 9, 8), date(2026, 9, 9), date(2026, 9, 10)] if case == "too_long" else [date(2026, 9, 8)]
+    for day in gap:
+        if case == "not_budget":
+            _seed_budget_skip(ledger, day, status="rejected", reasons=("score_below_threshold",))
+        elif case != "no_record":
+            _seed_budget_skip(ledger, day)
+    if case == "analysed":
+        # A real analysis that day (e.g. a watch verdict) must not be bridged over.
+        report_signal(ledger, date(2026, 9, 8), action="watch")
+    review_day = date(2026, 9, 11) if case == "too_long" else date(2026, 9, 9)
+    result = adjudicate(ledger, service, review_day)
+    assert not result["plan_authorized"] and result["confirmation_count"] == 1
+    assert result["evidence"]["budget_skipped_bridge_sessions"] == []
+
+
 def test_watch_between_buys_still_breaks_confirmation_even_with_deferral_record(ledger):
     service = PaperTradingService(repo=PaperTradingRepository(ledger))
     _seed_regime(ledger, date(2026, 9, 8), "risk_off")

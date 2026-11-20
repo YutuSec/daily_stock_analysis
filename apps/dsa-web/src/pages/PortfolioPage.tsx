@@ -728,6 +728,38 @@ const PortfolioPage: React.FC = () => {
       });
       await refreshPortfolioData();
       setTradeForm((prev) => ({ ...prev, symbol: '', tradeUid: '', note: '' }));
+      if (tradeForm.side === 'sell') {
+        // 卖出后自动把减仓同步到已导入的模拟仓位；失败不影响真实流水。
+        try {
+          const message = await syncReductionsToPaper(tradeForm.tradeDate);
+          if (message) setPositionAnalysisMessage(message);
+        } catch (syncErr) {
+          setError(getParsedApiError(syncErr));
+        }
+      }
+    } catch (err) {
+      setError(getParsedApiError(err));
+    }
+  };
+
+  /** 把真实账户的卖出/清仓同步到已导入的模拟仓位；返回一句结果说明。 */
+  const syncReductionsToPaper = async (tradeDate?: string): Promise<string | null> => {
+    const result = await paperTradingApi.syncReductionsFromPortfolio(tradeDate || getTodayIso());
+    const changed = result.items.filter((item) => item.result === 'reduced' || item.result === 'closed');
+    const failed = result.items.filter((item) => item.result === 'failed');
+    if (!changed.length && !failed.length) return null;
+    const parts = changed.map((item) => (
+      `${item.stockCode} ${item.result === 'closed' ? '清仓' : '减仓'} ${item.reducedQuantity ?? ''} 股 @${item.price ?? '--'}`
+    ));
+    if (failed.length) parts.push(`${failed.length} 笔失败：${failed.map((item) => `${item.stockCode}(${item.reason})`).join('、')}`);
+    return `已同步到模拟交易：${parts.join('；')}`;
+  };
+
+  const handleSyncReductionsClick = async () => {
+    try {
+      setError(null);
+      const message = await syncReductionsToPaper();
+      setPositionAnalysisMessage(message ?? '模拟交易已与真实持仓一致，无需同步。');
     } catch (err) {
       setError(getParsedApiError(err));
     }
@@ -1038,6 +1070,10 @@ const PortfolioPage: React.FC = () => {
       decisionActionLabels,
     ) ?? text.alert
   );
+  // 总盈亏 = 已实现 + 未实现；与是否录入初始资金无关。
+  const totalPnl = snapshot && Number.isFinite(snapshot.realizedPnl) && Number.isFinite(snapshot.unrealizedPnl)
+    ? snapshot.realizedPnl + snapshot.unrealizedPnl
+    : null;
   const snapshotQualityMessage = snapshot?.dataQuality === 'partial' && snapshot.limitations?.length
     ? snapshot.limitations
       .map((limitation) => formatPortfolioLimitation(limitation, language))
@@ -1228,7 +1264,22 @@ const PortfolioPage: React.FC = () => {
         />
       ) : null}
 
-      <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+      <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3">
+        <Card variant="gradient" padding="md">
+          <p className="text-xs text-secondary">{text.totalPnl}</p>
+          <p
+            className={`mt-1 text-xl font-semibold ${
+              totalPnl === null ? 'text-foreground' : totalPnl >= 0 ? 'text-success' : 'text-danger'
+            }`}
+          >
+            {totalPnl === null ? '--' : formatMoney(totalPnl, snapshot?.currency || 'CNY')}
+          </p>
+          <p className="mt-1 text-xs text-secondary">
+            {text.realizedPnlShort} {formatMoney(snapshot?.realizedPnl, snapshot?.currency || 'CNY')}
+            {' · '}
+            {text.unrealizedPnlShort} {formatMoney(snapshot?.unrealizedPnl, snapshot?.currency || 'CNY')}
+          </p>
+        </Card>
         <Card variant="gradient" padding="md">
           <p className="text-xs text-secondary">{text.totalEquity}</p>
           <p className="mt-1 text-xl font-semibold text-foreground">{formatMoney(snapshot?.totalEquity, snapshot?.currency || 'CNY')}</p>
@@ -1270,6 +1321,15 @@ const PortfolioPage: React.FC = () => {
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-foreground">{text.positionsTitle}</h2>
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                className="btn-secondary !h-9 !px-3 !text-xs"
+                onClick={() => void handleSyncReductionsClick()}
+                disabled={isLoading}
+                title={language === 'zh' ? '把真实账户的卖出/清仓同步到已导入的模拟仓位' : 'Mirror real sells into imported paper lots'}
+              >
+                {language === 'zh' ? '同步减仓到模拟' : 'Sync sells to paper'}
+              </button>
               {analysisModels.length > 0 ? (
                 <select
                   aria-label={language === 'zh' ? '持仓分析模型' : 'Portfolio analysis model'}

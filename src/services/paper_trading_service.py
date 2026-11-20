@@ -7,6 +7,7 @@ import json
 import hashlib
 import math
 import re
+import threading
 from bisect import bisect_right
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
@@ -14,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, desc, func, or_, select, text, update
+from sqlalchemy import event as sa_event
 from sqlalchemy.exc import IntegrityError
 
 from data_provider.base import DataFetcherManager
@@ -61,6 +63,7 @@ from src.storage import (
     AnalysisReportExecutionIntent,
     DailyMarketRegime,
     DecisionSignalRecord,
+    MarketOpportunityCandidate,
     PaperAccountRiskEvent,
     PaperAccountRiskSnapshot,
     PaperCapitalAdjustment,
@@ -80,6 +83,7 @@ from src.storage import (
     PaperTradeEvent,
     StockDaily,
     PortfolioPosition,
+    PortfolioTrade,
     REPORT_EXECUTION_SCOPE_PRIMARY,
     authorized_report_execution_clause,
     evaluate_report_execution_intent,
@@ -104,6 +108,9 @@ INTRADAY_MIN_FACTOR_DOMAINS = 2
 INTRADAY_MIN_COMPOSITE_SCORE = 0.6
 INTRADAY_MIN_RISK_REWARD = 1.2
 INTRADAY_MAX_QUOTE_STALE_SECONDS = 360
+OPENING_NEW_ENTRY_EMBARGO_END = time(9, 45)
+_DIRECT_FEISHU_QUEUE: Dict[str, str] = {}
+_DIRECT_FEISHU_LOCK = threading.Lock()
 QUOTE_CLOCK_SKEW_SECONDS = 120
 MANUAL_ANALYSIS_SOURCES = frozenset({"api", "web", "bot", "cli", "desktop", "manual"})
 REANALYSIS_RECONCILE_GRACE_SECONDS = 900
@@ -1123,6 +1130,68 @@ class PaperTradingService:
             return None
         return gap
 
+    MAX_BUDGET_GAP_SESSIONS = 2
+
+    def _budget_skipped_gap_sessions(
+        self,
+        session,
+        *,
+        market: str,
+        stock_code: str,
+        last_session: date,
+        report_session: date,
+    ) -> Optional[List[str]]:
+        """名额不足顺延：中间每个交易日都是机会池因分析名额满而降为观察（未分析）才允许衔接。
+
+        每个缺口交易日都必须有一条该股的机会池候选记录，状态为 observing 且拒绝原因
+        包含 analysis_candidate_budget；当天若有该股的分析报告则不算缺口（真实分析的
+        结论可能是矛盾的）。缺口最多 2 个交易日。
+        """
+
+        gap: List[str] = []
+        cursor = last_session
+        for _ in range(self.MAX_BUDGET_GAP_SESSIONS + 1):
+            cursor = self._next_trading_session(market, cursor)
+            if cursor >= report_session:
+                break
+            gap.append(cursor.isoformat())
+        else:
+            return None
+        if cursor != report_session or not gap:
+            return None
+        code = str(stock_code or "").split(".")[0]
+        for item in gap:
+            day = date.fromisoformat(item)
+            rows = session.execute(
+                select(MarketOpportunityCandidate).where(
+                    MarketOpportunityCandidate.market == str(market or "").lower(),
+                    MarketOpportunityCandidate.stock_code == code,
+                    MarketOpportunityCandidate.as_of == day,
+                )
+            ).scalars().all()
+            budget_skipped = False
+            for row in rows:
+                try:
+                    reasons = json.loads(row.rejection_reasons_json or "[]")
+                except (TypeError, ValueError):
+                    reasons = []
+                if row.status == "observing" and "analysis_candidate_budget" in (reasons or []):
+                    budget_skipped = True
+                    break
+            if not budget_skipped:
+                return None
+            analysed = session.execute(
+                select(AnalysisHistory.id).where(
+                    AnalysisHistory.code.in_([code, f"{code}.SH", f"{code}.SZ", f"{code}.BJ"]),
+                    # analysis_history.created_at 存的是北京时间
+                    AnalysisHistory.created_at >= datetime.combine(day, time.min),
+                    AnalysisHistory.created_at < datetime.combine(day + timedelta(days=1), time.min),
+                ).limit(1)
+            ).first()
+            if analysed is not None:
+                return None
+        return gap
+
     @staticmethod
     def _lock_strategy_state(session) -> None:
         """Serialize first-thesis inserts across report hooks and bootstrap."""
@@ -1441,6 +1510,7 @@ class PaperTradingService:
             # confirmation. Carry evidence only across adjacent sessions.
             # 例外：机会池复核因红灯未放行而顺延的交易日没有做分析，不算打断相邻关系。
             bridged_sessions: List[str] = []
+            budget_bridged_sessions: List[str] = []
             for dates in (confirmation_dates, contradiction_dates):
                 if dates:
                     last_expiry = market_context_freshness_expires_at(market, date.fromisoformat(dates[-1]))
@@ -1458,6 +1528,17 @@ class PaperTradingService:
                             if dates is confirmation_dates and next_day is not None
                             else None
                         )
+                        if not bridged and dates is confirmation_dates and next_day is not None:
+                            # 例外 2：机会池因分析名额满而没分析的交易日，同样不算打断。
+                            bridged = self._budget_skipped_gap_sessions(
+                                session,
+                                market=market,
+                                stock_code=stock_code,
+                                last_session=date.fromisoformat(dates[-1]),
+                                report_session=report_session_date,
+                            )
+                            if bridged:
+                                budget_bridged_sessions = bridged
                         if bridged:
                             bridged_sessions = bridged
                         else:
@@ -1652,7 +1733,8 @@ class PaperTradingService:
                 "confirmation_expires_at": confirmation_expires_at.isoformat() if confirmation_expires_at else None,
                 "declared_session_date": declared_session.isoformat() if declared_session else None,
                 "verified_intraday_reanalysis": verified_intraday_reanalysis,
-                "red_light_deferred_bridge_sessions": bridged_sessions,
+                "red_light_deferred_bridge_sessions": [s for s in bridged_sessions if s not in budget_bridged_sessions],
+                "budget_skipped_bridge_sessions": budget_bridged_sessions,
             }
 
             if thesis is None:
@@ -3470,8 +3552,27 @@ class PaperTradingService:
             )
             item["source_kind"] = self._source_kind_for_report(source_kinds, row.source_report_id)
             item["held_sessions"] = held_sessions.get(int(row.id))
+            if getattr(row, "sync_origin", None) == "portfolio_import":
+                item["portfolio_sync"] = self._portfolio_sync_evidence(plans.get(int(row.plan_id)))
             items.append(item)
         return {"items": items, "total": total}
+
+    def _portfolio_sync_evidence(self, plan) -> Optional[Dict[str, Any]]:
+        """Display-only: user's own cost basis vs. the sync-time price the model is measured from."""
+
+        if plan is None:
+            return None
+        conditions, _ = self._json_list(getattr(plan, "descriptive_conditions_json", None) or "[]")
+        for item in conditions:
+            if isinstance(item, Mapping) and item.get("source") == "portfolio_sync":
+                return {
+                    "pnl_baseline": item.get("pnl_baseline") or "user_cost_basis_legacy",
+                    "import_price": item.get("import_price"),
+                    "import_price_source": item.get("import_price_source"),
+                    "user_cost_basis": item.get("user_cost_basis"),
+                    "risk_notes": list(item.get("risk_notes") or []),
+                }
+        return None
 
     def list_holdings(
         self, *, model: Optional[str] = None, offset: int = 0, limit: int = 100,
@@ -4126,6 +4227,48 @@ class PaperTradingService:
                 "context_frozen_at": utc_naive_now().isoformat(),
             }
 
+    def _portfolio_import_mark_price(
+        self,
+        session,
+        *,
+        market: str,
+        stock_code: str,
+        fetcher_manager: Any = None,
+        current_time: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Market price at the moment of import; the model's P&L starts here.
+
+        Fresh realtime quote first, then the latest completed daily close.  Never
+        falls back to the user's cost basis: a missing mark rejects the import.
+        """
+
+        now = current_time or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        quote_error: Optional[str] = None
+        try:
+            manager = fetcher_manager or DataFetcherManager()
+            quote = self._fetch_quote(manager, stock_code)
+            price, quote_error = self._fresh_quote_price(quote, observed_at=now)
+            if price is not None:
+                return {"price": float(price), "source": "realtime_quote", "observed_at": now.isoformat()}
+        except Exception as exc:  # pragma: no cover - network guard
+            quote_error = f"quote_fetch_failed:{type(exc).__name__}"
+        through = get_effective_trading_date(market, current_time=now)
+        daily = self._latest_complete_daily_mark(session, market=market, stock_code=stock_code, through=through)
+        close = self._safe_float(getattr(daily, "close", None)) if daily is not None else None
+        if close is not None:
+            return {
+                "price": float(close),
+                "source": "stock_daily_close",
+                "observed_at": daily.date.isoformat(),
+                "realtime_error": quote_error,
+            }
+        raise ValueError(
+            f"no reliable market price for {market}/{stock_code} to start paper P&L "
+            f"(realtime: {quote_error or 'unavailable'}; no completed daily close)"
+        )
+
     def sync_portfolio_position_to_paper(
         self,
         *,
@@ -4133,7 +4276,14 @@ class PaperTradingService:
         source_models: Sequence[str],
         trade_date: date,
         idempotency_key: str,
+        fetcher_manager: Any = None,
+        current_time: Optional[datetime] = None,
     ) -> Dict[str, Any]:
+        """Import a real holding into model paper ledgers at the current market price.
+
+        The model is only accountable from the sync moment on: the paper lot opens
+        at the market mark, while the user's own cost basis is kept for display.
+        """
         key_root = str(idempotency_key or "").strip()
         if not key_root:
             raise ValueError("idempotency_key is required")
@@ -4146,7 +4296,7 @@ class PaperTradingService:
             if portfolio_position is None:
                 raise PaperTradingNotFoundError(f"portfolio position not found: {portfolio_position_id}")
             quantity = self._positive_amount(portfolio_position.quantity, "portfolio quantity")
-            price = self._positive_amount(portfolio_position.avg_cost, "portfolio avg_cost")
+            user_cost_basis = self._positive_amount(portfolio_position.avg_cost, "portfolio avg_cost")
             identity = canonical_paper_identity(portfolio_position.market, portfolio_position.symbol)
             if identity is None:
                 raise ValueError("portfolio position identity is ambiguous or unsupported")
@@ -4157,11 +4307,12 @@ class PaperTradingService:
                 "market": market,
                 "stock_code": stock_code,
                 "quantity": round(quantity, 8),
-                "price": round(price, 8),
                 "trade_date": trade_date.isoformat(),
                 "currency": currency,
                 "direction": "portfolio_to_paper",
             }
+            mark: Optional[Dict[str, Any]] = None
+            price = 0.0
             prepared: List[Dict[str, Any]] = []
             for model in models:
                 payload = {**payload_base, "source_model": model}
@@ -4218,6 +4369,15 @@ class PaperTradingService:
                 if open_position is not None:
                     raise PaperTradingConflictError(f"paper position already open for {model} {market}/{stock_code}")
                 account = self._get_or_create_account(session, source_model=model, market=market)
+                if mark is None:
+                    mark = self._portfolio_import_mark_price(
+                        session,
+                        market=market,
+                        stock_code=stock_code,
+                        fetcher_manager=fetcher_manager,
+                        current_time=current_time,
+                    )
+                    price = self._positive_amount(mark["price"], "import market price")
                 allocated = quantity * price
                 if float(account.cash or 0.0) + 1e-8 < allocated:
                     raise ValueError(
@@ -4258,6 +4418,27 @@ class PaperTradingService:
                     import_style_settings.get("max_holding_sessions")
                     or self.max_holding_sessions
                 )
+                report_stop = self._safe_price(getattr(report, "stop_loss", None))
+                report_target = self._safe_price(getattr(report, "take_profit", None))
+                import_stop = report_stop if report_stop is not None and report_stop < price else None
+                import_target = report_target if report_target is not None and report_target > price else None
+                risk_notes = []
+                if report_stop is not None and import_stop is None:
+                    risk_notes.append("report_stop_not_below_import_price")
+                if report_target is not None and import_target is None:
+                    risk_notes.append("report_target_not_above_import_price")
+                import_evidence = {
+                    "source": "portfolio_sync",
+                    "reason": "seed_existing_holding",
+                    "pnl_baseline": "import_market_price",
+                    "import_price": price,
+                    "import_price_source": (mark or {}).get("source"),
+                    "import_price_observed_at": (mark or {}).get("observed_at"),
+                    "user_cost_basis": user_cost_basis,
+                    "report_stop_loss": report_stop,
+                    "report_target_price": report_target,
+                    "risk_notes": risk_notes,
+                }
                 plan = PaperExecutionPlan(
                     plan_key=(
                         f"portfolio-import:{model}:{market}:{stock_code}:"
@@ -4276,11 +4457,9 @@ class PaperTradingService:
                     executable=False,
                     status="triggered",
                     rules_json="[]",
-                    descriptive_conditions_json=self._json_dumps([
-                        {"source": "portfolio_sync", "reason": "seed_existing_holding"}
-                    ]),
-                    stop_loss=getattr(report, "stop_loss", None),
-                    target_price=getattr(report, "take_profit", None),
+                    descriptive_conditions_json=self._json_dumps([import_evidence]),
+                    stop_loss=import_stop,
+                    target_price=import_target,
                     max_holding_sessions=import_max_holding_sessions,
                     trading_style=import_style,
                     trading_style_policy_version=TRADING_STYLE_POLICY_VERSION,
@@ -4333,8 +4512,8 @@ class PaperTradingService:
                     source_portfolio_position_id=int(portfolio_position_id),
                     last_synced_at=now,
                     sellability_rule=self._sellability_rule_for(market, stock_code),
-                    stop_loss=getattr(report, "stop_loss", None),
-                    target_price=getattr(report, "take_profit", None),
+                    stop_loss=import_stop,
+                    target_price=import_target,
                     max_holding_sessions=import_max_holding_sessions,
                     trading_style=plan.trading_style,
                     trading_style_policy_version=plan.trading_style_policy_version,
@@ -4361,7 +4540,7 @@ class PaperTradingService:
                     fees=0.0,
                     net_amount=allocated,
                     fill_price=price,
-                    fill_evidence_grade="portfolio_import_cost_basis",
+                    fill_evidence_grade=f"import_{(mark or {}).get('source') or 'market_mark'}"[:32],
                     reason="portfolio_import",
                     capital_account_id=account.id,
                     currency=currency,
@@ -4375,6 +4554,9 @@ class PaperTradingService:
                         "quantity": quantity,
                         "portfolio_position_id": int(portfolio_position_id),
                         "sync_status": "synced_from_portfolio",
+                        "stop_loss": import_stop,
+                        "target_price": import_target,
+                        **{k: v for k, v in import_evidence.items() if k not in {"source", "reason"}},
                     }),
                 )
                 session.add(event)
@@ -4397,13 +4579,256 @@ class PaperTradingService:
                     fee=0.0,
                     trade_date=trade_date,
                     origin="portfolio_import",
-                    details_json=self._json_dumps(entry["payload"]),
+                    details_json=self._json_dumps({**entry["payload"], **import_evidence}),
                 )
                 session.add(link)
                 session.flush()
                 items.append(self._serialize_sync_link(link))
                 created = True
             return {"created": created, "items": items}
+
+    def sync_portfolio_reductions_to_paper(
+        self,
+        *,
+        trade_date: date,
+        source_models: Optional[Sequence[str]] = None,
+        fetcher_manager: Any = None,
+        current_time: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Mirror real sells into paper lots that were imported from the portfolio.
+
+        For every open ``portfolio_import`` lot, the real holding quantity (fresh
+        snapshot, so cleared caches and fully-sold symbols are handled) is the
+        target.  The paper lot is reduced to it at the user's own sell price and
+        fees (weighted over unconsumed real sells since the import), falling back
+        to the market mark.  Reruns are no-ops once quantities match.  Real
+        increases are reported, never mirrored.
+        """
+
+        if not isinstance(trade_date, date):
+            raise ValueError("trade_date is required")
+        models = set(self._validate_sync_models(source_models)) if source_models else None
+
+        from src.services.portfolio_service import PortfolioService
+
+        real_quantity: Dict[Tuple[int, str, str], float] = {}
+        snapshot_accounts: set = set()
+        with self.db.get_session() as session:
+            account_ids = sorted({
+                int(row.portfolio_account_id)
+                for row in session.execute(
+                    select(PaperSyncLink).where(
+                        PaperSyncLink.origin == "portfolio_import",
+                        PaperSyncLink.portfolio_account_id.isnot(None),
+                    )
+                ).scalars().all()
+            })
+        for account_id in account_ids:
+            snapshot = PortfolioService().get_portfolio_snapshot(
+                account_id=account_id, as_of=trade_date, include_realtime=False,
+            )
+            snapshot_accounts.add(account_id)
+            for account in snapshot.get("accounts") or []:
+                for item in account.get("positions") or []:
+                    identity = canonical_paper_identity(item.get("market"), item.get("symbol"))
+                    if identity is None:
+                        continue
+                    key = (account_id, identity[0], identity[1])
+                    real_quantity[key] = real_quantity.get(key, 0.0) + float(item.get("quantity") or 0.0)
+
+        items: List[Dict[str, Any]] = []
+        created = False
+        with self._ledger_write_session() as session:
+            positions = session.execute(
+                select(PaperPosition)
+                .where(PaperPosition.status == "open", PaperPosition.sync_origin == "portfolio_import")
+                .order_by(PaperPosition.id)
+            ).scalars().all()
+            for position in positions:
+                if models is not None and position.source_model not in models:
+                    continue
+                link = session.execute(
+                    select(PaperSyncLink)
+                    .where(
+                        PaperSyncLink.paper_position_id == position.id,
+                        PaperSyncLink.origin == "portfolio_import",
+                    )
+                    .order_by(PaperSyncLink.id)
+                    .limit(1)
+                ).scalar_one_or_none()
+                base = {"paper_position_id": position.id, "source_model": position.source_model,
+                        "stock_code": position.stock_code, "paper_quantity": float(position.quantity or 0.0)}
+                if link is None or link.portfolio_account_id is None:
+                    items.append({**base, "result": "skipped", "reason": "missing_import_link"})
+                    continue
+                account_id = int(link.portfolio_account_id)
+                if account_id not in snapshot_accounts:
+                    items.append({**base, "result": "skipped", "reason": "portfolio_snapshot_unavailable"})
+                    continue
+                target = real_quantity.get((account_id, position.market, position.stock_code), 0.0)
+                paper_qty = float(position.quantity or 0.0)
+                base["real_quantity"] = target
+                if target > paper_qty + 1e-9:
+                    items.append({**base, "result": "skipped", "reason": "real_increase_not_mirrored"})
+                    continue
+                reduce_qty = round(paper_qty - target, 8)
+                if reduce_qty <= 1e-9:
+                    items.append({**base, "result": "in_sync"})
+                    continue
+
+                consumed: set = set()
+                for prior in session.execute(
+                    select(PaperSyncLink).where(
+                        PaperSyncLink.paper_position_id == position.id,
+                        PaperSyncLink.origin == "portfolio_sync_reduce",
+                    )
+                ).scalars().all():
+                    details, _ = self._json_object(prior.details_json or "{}")
+                    consumed.update(int(x) for x in details.get("portfolio_trade_ids") or [])
+                sells = [
+                    row for row in session.execute(
+                        select(PortfolioTrade)
+                        .where(
+                            PortfolioTrade.account_id == account_id,
+                            PortfolioTrade.side == "sell",
+                            PortfolioTrade.trade_date >= link.trade_date,
+                        )
+                        .order_by(PortfolioTrade.trade_date, PortfolioTrade.id)
+                    ).scalars().all()
+                    if row.id not in consumed
+                    and canonical_paper_identity(row.market, row.symbol) == (position.market, position.stock_code)
+                ]
+                sold_qty = sum(float(row.quantity or 0.0) for row in sells)
+                if sold_qty > 0:
+                    price = sum(float(row.price) * float(row.quantity) for row in sells) / sold_qty
+                    real_fees = sum(float(row.fee or 0.0) + float(row.tax or 0.0) for row in sells)
+                    fees = real_fees * min(1.0, reduce_qty / sold_qty)
+                    price_source = "portfolio_sell_trades"
+                else:
+                    mark = self._portfolio_import_mark_price(
+                        session, market=position.market, stock_code=position.stock_code,
+                        fetcher_manager=fetcher_manager, current_time=current_time,
+                    )
+                    price = self._positive_amount(mark["price"], "reduction market price")
+                    fees = 0.0
+                    price_source = f"mark_{mark.get('source')}"
+                gross = reduce_qty * price
+                fill = {
+                    "quantity": reduce_qty,
+                    "fill_price": price,
+                    "gross_amount": gross,
+                    "fees": fees,
+                    "net_amount": gross - fees,
+                    "evidence_grade": f"sync_{price_source}"[:32],
+                }
+                # 镜像真实成交：这些股份在导入前早已持有，模拟账本的 T+1 冻结不适用。
+                position.available_quantity = paper_qty
+                position.frozen_quantity = 0.0
+                account = (
+                    session.get(PaperCapitalAccount, int(position.capital_account_id))
+                    if position.capital_account_id is not None else None
+                )
+                reason = "portfolio_sync_reduce"
+                fill_result, fill_error = self._apply_position_exit(
+                    session, account, position,
+                    quote_price=price, reason=reason, event_date=trade_date,
+                    requested_quantity=reduce_qty, fill_override=fill,
+                )
+                if fill_error:
+                    items.append({**base, "result": "failed", "reason": fill_error})
+                    continue
+                assert fill_result is not None
+                plan_row = session.get(PaperExecutionPlan, position.plan_id)
+                if plan_row is not None:
+                    still_live = self._plan_has_live_lots_or_pending_legs(
+                        session, plan_row,
+                        exclude_position_id=position.id if position.status == "closed" else None,
+                    )
+                    plan_row.status = "triggered" if still_live else "closed"
+                    plan_row.updated_at = utc_naive_now()
+                event_type = "close" if position.status == "closed" else "reduce"
+                trade_ids = [int(row.id) for row in sells]
+                event_row = PaperTradeEvent(
+                    event_key=f"portfolio-sync-reduce:{position.id}:to:{round(target, 4)}:{trade_date.isoformat()}",
+                    plan_id=position.plan_id,
+                    position_id=position.id,
+                    source_report_id=position.source_report_id,
+                    decision_signal_id=position.decision_signal_id,
+                    source_model=position.source_model,
+                    market=position.market,
+                    stock_code=position.stock_code,
+                    stock_name=position.stock_name,
+                    event_type=event_type,
+                    event_date=trade_date,
+                    price=price,
+                    quantity=reduce_qty,
+                    gross_amount=gross,
+                    fees=fees,
+                    net_amount=gross - fees,
+                    gross_realized_pnl=fill_result.get("realized_gross_pnl"),
+                    net_realized_pnl=fill_result.get("realized_pnl"),
+                    fill_price=price,
+                    fill_evidence_grade=fill["evidence_grade"],
+                    reason=reason,
+                    capital_account_id=account.id if account is not None else None,
+                    currency=account.currency if account is not None else position.currency,
+                    allocated_capital=fill_result["cost_reduced"],
+                    cash_after=account.cash if account is not None else None,
+                    exposure_after=account.exposure if account is not None else None,
+                    realized_pnl_after=account.realized_pnl if account is not None else None,
+                    details_json=self._json_dumps({
+                        "simulated": True,
+                        "origin": "portfolio_sync_reduce",
+                        "real_quantity_target": target,
+                        "price_source": price_source,
+                        "portfolio_trade_ids": trade_ids,
+                        "t1_bypassed": "mirror_of_real_execution",
+                        "remaining_quantity": fill_result["remaining_quantity"],
+                        "realized_pnl": fill_result["realized_pnl"],
+                    }),
+                )
+                session.add(event_row)
+                session.flush()
+                self._ensure_lifecycle_dispatch(session, event_row, account=account, lifecycle="close")
+                sync_row = PaperSyncLink(
+                    idempotency_key=f"portfolio-sync-reduce:{event_row.id}",
+                    payload_hash=hashlib.sha256(event_row.event_key.encode("utf-8")).hexdigest(),
+                    direction="portfolio_to_paper",
+                    status="synced",
+                    source_model=position.source_model,
+                    market=position.market,
+                    stock_code=position.stock_code,
+                    portfolio_account_id=account_id,
+                    portfolio_position_id=link.portfolio_position_id,
+                    portfolio_trade_id=trade_ids[-1] if trade_ids else None,
+                    paper_plan_id=position.plan_id,
+                    paper_position_id=position.id,
+                    paper_event_id=event_row.id,
+                    quantity=reduce_qty,
+                    price=price,
+                    fee=fees,
+                    trade_date=trade_date,
+                    origin="portfolio_sync_reduce",
+                    details_json=self._json_dumps({
+                        "portfolio_trade_ids": trade_ids,
+                        "price_source": price_source,
+                        "real_quantity_target": target,
+                    }),
+                )
+                session.add(sync_row)
+                session.flush()
+                created = True
+                items.append({
+                    **base,
+                    "result": "closed" if position.status == "closed" else "reduced",
+                    "reduced_quantity": reduce_qty,
+                    "price": round(price, 6),
+                    "price_source": price_source,
+                    "fees": round(fees, 4),
+                    "realized_pnl": round(float(fill_result["realized_pnl"]), 2),
+                    "remaining_quantity": fill_result["remaining_quantity"],
+                })
+        return {"created": created, "items": items}
 
     def sync_paper_position_to_portfolio(
         self,
@@ -7141,23 +7566,20 @@ class PaperTradingService:
         session.add(row)
         session.flush()
         if result == "applied" and self.feishu_notify:
-            self._enqueue_risk_revision_dispatch(session, position=position, revision=row, source=source)
+            self._queue_feishu_after_commit(
+                session,
+                key=f"paper-risk-revision:{revision_key}",
+                content=self._risk_revision_message(position=position, revision=row, source=source),
+            )
         return row
 
-    def _enqueue_risk_revision_dispatch(
+    def _risk_revision_message(
         self,
-        session,
         *,
         position: "PaperPosition",
         revision: "PaperRiskRevision",
         source: str,
-    ) -> Optional["PaperNotificationDispatch"]:
-        dispatch_key = f"paper-risk-revision:rev:{revision.id}:feishu"
-        existing = session.execute(select(PaperNotificationDispatch).where(
-            PaperNotificationDispatch.dispatch_key == dispatch_key
-        )).scalar_one_or_none()
-        if existing is not None:
-            return existing
+    ) -> str:
         source_label = {
             "model_signal": "LLM报告修订",
             "holding_risk_monitor": "持仓风控监控",
@@ -7168,7 +7590,7 @@ class PaperTradingService:
         target_change = ""
         if revision.old_target_price is not None and revision.applied_target_price is not None and revision.applied_target_price != revision.old_target_price:
             target_change = f"{revision.old_target_price:.4f} → {revision.applied_target_price:.4f}"
-        content = (
+        return (
             "【持仓风控调整】仅纸面模拟\n"
             f"来源: {source_label}\n"
             f"模型: {position.source_model}\n"
@@ -7178,20 +7600,37 @@ class PaperTradingService:
             f"修订原因: {revision.reason}\n"
             f"时间: {self._format_china_time(revision.evaluated_at) or '—'}"
         )
-        status = "pending"
-        if not self._feishu_route_configured():
-            status = "unconfigured"
-        dispatch = PaperNotificationDispatch(
-            dispatch_key=dispatch_key,
-            event_id=None,
-            channel="feishu",
-            status=status,
-            attempt_count=0,
-            payload_json=self._json_dumps({"content": content, "revision_id": revision.id}),
-        )
-        session.add(dispatch)
-        session.flush()
-        return dispatch
+
+    @staticmethod
+    def _queue_feishu_after_commit(session, *, key: str, content: str) -> None:
+        """不依赖交易事件的飞书提醒：事务提交后才进入进程内待发队列，回滚则丢弃。
+
+        paper_notification_dispatches.event_id 非空，只能承载开平仓事件；风控调整、
+        到期续持这类提醒走这里，由 dispatch_pending_notifications 统一发送（尽力而为，不重试）。
+        """
+
+        session.connection()  # 确保处于事务中，回滚事件才会触发
+        pending = session.info.setdefault("dsa_direct_feishu", {})
+        if not pending:
+            def _after_commit(committed_session):
+                items = committed_session.info.pop("dsa_direct_feishu", {}) or {}
+                with _DIRECT_FEISHU_LOCK:
+                    for item_key, item_content in items.items():
+                        _DIRECT_FEISHU_QUEUE.setdefault(item_key, item_content)
+
+            def _after_rollback(rolled_back_session, _previous_transaction=None):
+                rolled_back_session.info.pop("dsa_direct_feishu", None)
+
+            sa_event.listen(session, "after_commit", _after_commit, once=True)
+            sa_event.listen(session, "after_soft_rollback", _after_rollback, once=True)
+        pending[key] = content
+
+    @staticmethod
+    def _drain_direct_feishu_queue() -> List[Tuple[str, str]]:
+        with _DIRECT_FEISHU_LOCK:
+            items = list(_DIRECT_FEISHU_QUEUE.items())
+            _DIRECT_FEISHU_QUEUE.clear()
+        return items
 
     def _risk_revision_values_from_eligibility(self, eligibility: Mapping[str, Any]) -> Tuple[Optional[float], Optional[float]]:
         snapshot = eligibility.get("holding_snapshot") if isinstance(eligibility, Mapping) else None
@@ -8751,6 +9190,21 @@ class PaperTradingService:
                 result="failed_closed",
                 action="none",
                 reasons=["opening_gap_veto"],
+                evidence=evidence,
+                required_passed=False,
+            )
+        opening_window = self._opening_entry_window_veto(phase)
+        if opening_window:
+            evidence["opening_entry_window"] = opening_window
+            return self._persist_intraday_outcome(
+                plan=plan,
+                position=None,
+                now=now,
+                bucket=bucket,
+                quote=quote,
+                result="not_triggered",
+                action="none",
+                reasons=["opening_entry_window"],
                 evidence=evidence,
                 required_passed=False,
             )
@@ -11048,6 +11502,24 @@ class PaperTradingService:
         }
 
     @staticmethod
+    def _opening_entry_window_veto(phase) -> Optional[Dict[str, Any]]:
+        """A 股开盘后 15 分钟内价格与量比都不可靠，不开新仓（出场/止损不受影响）。"""
+
+        local_time = getattr(phase, "market_local_time", None)
+        if not isinstance(local_time, datetime):
+            return None
+        if str(getattr(phase, "market", "") or "").lower() != "cn":
+            return None
+        if not (time(9, 30) <= local_time.time() < OPENING_NEW_ENTRY_EMBARGO_END):
+            return None
+        return {
+            "type": "opening_entry_window",
+            "policy": "no_new_entry_in_first_15_minutes",
+            "embargo_until": OPENING_NEW_ENTRY_EMBARGO_END.isoformat(),
+            "market_local_time": local_time.isoformat(),
+        }
+
+    @staticmethod
     def _entry_upper_bound(rules) -> Optional[float]:
         candidates: List[float] = []
         for rule in rules or []:
@@ -11128,25 +11600,14 @@ class PaperTradingService:
             "counts_for_entry": False,
         }
 
-    def _momentum_floor_pct(self, plan, pre_close) -> Tuple[float, str]:
-        """Lowest session change that still counts as non-exhausted momentum.
-
-        Default is 0% (no down day).  When the plan's whole entry band sits
-        below the prior close, any fill inside the band is by construction a
-        down day, so requiring ``change >= 0`` would make the plan impossible
-        to execute.  In that case the floor is the change implied by the band's
-        lower edge; falling below the band is still rejected by the price rule.
-        """
+    def _entry_band_below_prior_close(self, plan, pre_close) -> bool:
+        """Whole entry band under the prior close: any fill is a down-day pullback."""
 
         if plan is None or not self._positive_finite(pre_close):
-            return 0.0, "non_negative_session_change"
+            return False
         rules, _ = self._json_list(getattr(plan, "rules_json", None) or "[]")
-        entry_low, entry_high = self._plan_entry_bounds(rules)
-        if entry_high is None or entry_high >= float(pre_close):
-            return 0.0, "non_negative_session_change"
-        anchor = entry_low if entry_low is not None else entry_high
-        floor = (anchor / float(pre_close) - 1.0) * 100.0 - 0.01
-        return floor, "entry_band_below_prior_close"
+        _entry_low, entry_high = self._plan_entry_bounds(rules)
+        return entry_high is not None and entry_high < float(pre_close)
 
     def _factor_momentum(self, price, quote, complete, *, plan=None):
         change_pct = getattr(quote, "change_pct", None)
@@ -11155,17 +11616,16 @@ class PaperTradingService:
             pre_close = complete[-1].get("close")
         parsed_change = self._safe_float(change_pct)
         available = parsed_change is not None or self._positive_finite(pre_close)
-        floor_pct, floor_basis = self._momentum_floor_pct(plan, pre_close)
         passed = False
         if parsed_change is not None:
-            passed = floor_pct <= parsed_change <= 8
+            passed = 0 <= parsed_change <= 8
         elif self._positive_finite(pre_close):
             change_pct = (price / float(pre_close) - 1.0) * 100.0
-            passed = floor_pct <= change_pct <= 8
+            passed = 0 <= change_pct <= 8
         return {
             "domain": "momentum", "available": available, "passed": bool(passed),
             "change_pct": change_pct, "pre_close": pre_close, "weight": FACTOR_WEIGHTS["momentum"],
-            "min_change_pct": round(floor_pct, 4), "min_change_basis": floor_basis,
+            "entry_band_below_prior_close": self._entry_band_below_prior_close(plan, pre_close),
         }
 
     def _factor_volume(self, quote, current, complete, *, mode: str):
@@ -11242,7 +11702,14 @@ class PaperTradingService:
     def _setup_factor_domains(self, plan, price, current, complete, *, quote=None, mode: str):
         setup = self._plan_strategy_setup(plan)
         setup_type = setup.get("setup_type")
-        if setup_type != "pullback":
+        if setup_type == "trend_continuation":
+            # 区间整体低于昨收时 trend_continuation 改按回踩校验，此时才需要回踩因子。
+            pre_close = getattr(quote, "pre_close", None) if quote is not None else None
+            if self._safe_float(pre_close) is None and complete:
+                pre_close = complete[-1].get("close")
+            if not self._entry_band_below_prior_close(plan, pre_close):
+                return []
+        elif setup_type != "pullback":
             return []
         return [
             self._factor_support_confirmation(price, setup.get("geometry_guard")),
@@ -11343,6 +11810,13 @@ class PaperTradingService:
             for item in factors
             if isinstance(item, Mapping) and item.get("domain") is not None
         }
+        declared_setup_type = setup_type
+        policy_override = None
+        if setup_type == "trend_continuation" and by_domain.get("momentum", {}).get("entry_band_below_prior_close"):
+            # 区间整体低于昨收 = 等回踩：不能放宽动量下限，改按回踩要求支撑确认/缩量证据。
+            setup_type = "pullback"
+            setup_policy = setup_factor_policy("pullback")
+            policy_override = "trend_continuation_band_below_prior_close_as_pullback"
         required = [str(domain) for domain in setup_policy.get("required_domains") or []]
         alternatives = [
             [str(domain) for domain in group]
@@ -11425,6 +11899,8 @@ class PaperTradingService:
             "setup_factor_policy": dict(setup_policy),
             "factor_domains": selected,
             "alternative_passed": alternative_passed,
+            "declared_setup_type": declared_setup_type,
+            "setup_policy_override": policy_override,
         }
 
     def _entry_policy(self, plan, current, prior_bars, *, mode: str) -> Dict[str, Any]:
@@ -11822,7 +12298,26 @@ class PaperTradingService:
                 sessions_held = sum(1 for bar in prior if bar["date"] > db_position.opened_on)
                 evidence["completed_sessions_held_before_today"] = sessions_held
                 if sessions_held + 1 >= db_position.max_holding_sessions:
-                    candidates.append({"kind": "time_exit", "action": "close", "reason": "expiry", "price": current["close"], "requested_quantity": float(db_position.quantity or 0.0)})
+                    renewal = self._holding_expiry_review(
+                        session,
+                        position=db_position,
+                        current=current,
+                        prior=prior,
+                        sessions_held=sessions_held,
+                        eval_date=eval_date,
+                    )
+                    evidence["holding_expiry_review"] = renewal
+                    if renewal.get("renewed"):
+                        db_position.max_holding_sessions = int(renewal["new_max_holding_sessions"])
+                        db_position.updated_at = utc_naive_now()
+                        if self.feishu_notify:
+                            self._queue_feishu_after_commit(
+                                session,
+                                key=f"paper-holding-renewal:{db_position.id}:{eval_date.isoformat()}",
+                                content=self._holding_renewal_message(db_position, renewal, eval_date),
+                            )
+                    else:
+                        candidates.append({"kind": "time_exit", "action": "close", "reason": "expiry", "price": current["close"], "requested_quantity": float(db_position.quantity or 0.0)})
                 if result != "failed_closed":
                     candidates.append({"kind": "hold", "action": "hold", "reason": "no_exit_condition_met"})
                     resolution = self.resolve_paper_intents(
@@ -12015,6 +12510,98 @@ class PaperTradingService:
                 "evaluation_date": eval_date.isoformat(),
                 "valid_for_date": valid_for.isoformat(),
             },
+        )
+
+    HOLDING_RENEWAL_CAP_MULTIPLIER = 4
+    HOLDING_RENEWAL_REPORT_MAX_AGE_DAYS = 5
+    HOLDING_RENEWAL_ACTIONS = {"hold", "add", "buy"}
+
+    def _holding_expiry_review(
+        self,
+        session,
+        *,
+        position: "PaperPosition",
+        current: Mapping[str, Any],
+        prior: Sequence[Mapping[str, Any]],
+        sessions_held: int,
+        eval_date: date,
+    ) -> Dict[str, Any]:
+        """到期复核：最新研判仍看好、价格在止损上方、趋势未坏才续期一轮，否则按到期平仓。"""
+
+        settings = self._style_settings_for_plan(position)
+        base = int(settings.get("max_holding_sessions") or self.max_holding_sessions or 15)
+        cap = base * self.HOLDING_RENEWAL_CAP_MULTIPLIER
+        current_max = int(position.max_holding_sessions or base)
+        review: Dict[str, Any] = {
+            "policy": "expiry_review_before_time_exit",
+            "renewed": False,
+            "sessions_held_including_today": sessions_held + 1,
+            "max_holding_sessions": current_max,
+            "base_sessions": base,
+            "cap_sessions": cap,
+            "checks": {},
+        }
+        if current_max >= cap:
+            review["reason"] = "renewal_cap_reached"
+            return review
+
+        close = float(current["close"])
+        stop = self._safe_price(getattr(position, "stop_loss", None))
+        review["checks"]["above_stop"] = {"passed": stop is not None and close > stop, "close": close, "stop_loss": stop}
+
+        closes = [float(bar["close"]) for bar in prior[-19:]] + [close]
+        if len(closes) >= 20:
+            ma5 = sum(closes[-5:]) / 5
+            ma20 = sum(closes[-20:]) / 20
+            review["checks"]["trend_intact"] = {"passed": ma5 >= ma20, "ma5": round(ma5, 4), "ma20": round(ma20, 4)}
+        else:
+            review["checks"]["trend_intact"] = {"passed": False, "reason": "insufficient_bars"}
+
+        report = self._latest_report_for_identity_in_session(
+            session,
+            source_model=position.source_model,
+            market=position.market,
+            stock_code=position.stock_code,
+        )
+        action = None
+        report_fresh = False
+        if report is not None:
+            raw, _error = self._json_object(getattr(report, "raw_result", None) or "{}")
+            holding_branch = (raw.get("position_actions") or {}).get("holding") if isinstance(raw.get("position_actions"), Mapping) else None
+            action = normalize_decision_action(
+                (holding_branch or {}).get("action") if isinstance(holding_branch, Mapping) else None
+            ) or normalize_decision_action(raw.get("action") or getattr(report, "operation_advice", None))
+            created = getattr(report, "created_at", None)
+            report_fresh = bool(created and (eval_date - created.date()).days <= self.HOLDING_RENEWAL_REPORT_MAX_AGE_DAYS)
+        review["checks"]["latest_verdict_supportive"] = {
+            "passed": bool(report_fresh and action in self.HOLDING_RENEWAL_ACTIONS),
+            "action": action,
+            "report_id": getattr(report, "id", None),
+            "fresh": report_fresh,
+        }
+
+        failed = [name for name, check in review["checks"].items() if not check.get("passed")]
+        if failed:
+            review["reason"] = "renewal_checks_failed:" + ",".join(failed)
+            return review
+        review["renewed"] = True
+        review["reason"] = "renewed"
+        review["new_max_holding_sessions"] = min(cap, current_max + base)
+        return review
+
+    def _holding_renewal_message(self, position: "PaperPosition", review: Mapping[str, Any], eval_date: date) -> str:
+        checks = review.get("checks") or {}
+        verdict = checks.get("latest_verdict_supportive") or {}
+        trend = checks.get("trend_intact") or {}
+        stop = (checks.get("above_stop") or {}).get("stop_loss")
+        return (
+            "【到期续持】仅纸面模拟\n"
+            f"模型: {position.source_model}\n"
+            f"股票: {getattr(position, 'stock_name', '') or ''} {position.stock_code}\n"
+            f"日期: {eval_date.isoformat()}，已持有 {review.get('sessions_held_including_today')} 个交易日\n"
+            f"续期: 持有上限 {review.get('max_holding_sessions')} → {review.get('new_max_holding_sessions')} 个交易日"
+            f"（总上限 {review.get('cap_sessions')}）\n"
+            f"依据: 最新研判={verdict.get('action')}，MA5 {trend.get('ma5')} ≥ MA20 {trend.get('ma20')}，收盘在止损 {stop} 上方"
         )
 
     def _split_complete_bars(self, bars, eval_date):
@@ -15050,6 +15637,14 @@ class PaperTradingService:
                     current.status = "failed"
                     current.last_error = error or "feishu_send_failed"
                     stats["failed"] += 1
+        for _key, content in self._drain_direct_feishu_queue():
+            try:
+                if sender.send_to_feishu(content):
+                    stats["sent"] += 1
+                else:
+                    stats["failed"] += 1
+            except Exception:  # pragma: no cover - defensive network guard
+                stats["failed"] += 1
         risk_stats = self.dispatch_pending_risk_notifications(sender=sender)
         return {
             "sent": stats["sent"] + risk_stats["sent"],

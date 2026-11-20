@@ -909,6 +909,52 @@ class PortfolioRepository:
                     identities.append(identity)
             return identities
 
+    def list_cached_open_positions(self, *, cost_method: str = "fifo") -> List[Dict[str, Any]]:
+        """Return cached non-zero positions of active accounts for one cost method."""
+        with self.db.get_session() as session:
+            rows = session.execute(
+                select(PortfolioPosition, PortfolioAccount.name)
+                .join(PortfolioAccount, PortfolioPosition.account_id == PortfolioAccount.id)
+                .where(
+                    PortfolioPosition.quantity > 0,
+                    PortfolioAccount.is_active.is_(True),
+                    PortfolioPosition.cost_method == cost_method,
+                )
+                .order_by(PortfolioPosition.account_id.asc(), PortfolioPosition.symbol.asc())
+            ).all()
+            lot_dates = {
+                (int(account_id), str(symbol)): open_date
+                for account_id, symbol, open_date in session.execute(
+                    select(
+                        PortfolioPositionLot.account_id,
+                        PortfolioPositionLot.symbol,
+                        func.min(PortfolioPositionLot.open_date),
+                    )
+                    .where(
+                        PortfolioPositionLot.remaining_quantity > 0,
+                        PortfolioPositionLot.cost_method == cost_method,
+                    )
+                    .group_by(PortfolioPositionLot.account_id, PortfolioPositionLot.symbol)
+                ).all()
+            }
+            return [
+                {
+                    "account_id": position.account_id,
+                    "account_name": account_name,
+                    "symbol": position.symbol,
+                    "market": position.market,
+                    "currency": position.currency,
+                    "quantity": float(position.quantity or 0.0),
+                    "avg_cost": float(position.avg_cost or 0.0),
+                    "total_cost": float(position.total_cost or 0.0),
+                    "last_price": float(position.last_price or 0.0),
+                    "market_value_base": float(position.market_value_base or 0.0),
+                    "unrealized_pnl_base": float(position.unrealized_pnl_base or 0.0),
+                    "earliest_open_date": lot_dates.get((int(position.account_id), str(position.symbol))),
+                }
+                for position, account_name in rows
+            ]
+
     def cached_position_id_map(
         self,
         *,
@@ -951,13 +997,12 @@ class PortfolioRepository:
         valuation_currency: str,
     ) -> None:
         with self.db.get_session() as session:
-            session.execute(
-                delete(PortfolioPosition).where(
-                    and_(
-                        PortfolioPosition.account_id == account_id,
-                        PortfolioPosition.cost_method == cost_method,
-                    )
-                )
+            self._upsert_positions_in_session(
+                session,
+                account_id=account_id,
+                cost_method=cost_method,
+                positions=positions,
+                valuation_currency=valuation_currency,
             )
             session.execute(
                 delete(PortfolioPositionLot).where(
@@ -967,24 +1012,6 @@ class PortfolioRepository:
                     )
                 )
             )
-
-            for item in positions:
-                session.add(
-                    PortfolioPosition(
-                        account_id=account_id,
-                        cost_method=cost_method,
-                        symbol=item["symbol"],
-                        market=item["market"],
-                        currency=item["currency"],
-                        quantity=float(item["quantity"]),
-                        avg_cost=float(item["avg_cost"]),
-                        total_cost=float(item["total_cost"]),
-                        last_price=float(item["last_price"]),
-                        market_value_base=float(item["market_value_base"]),
-                        unrealized_pnl_base=float(item["unrealized_pnl_base"]),
-                        valuation_currency=valuation_currency,
-                    )
-                )
 
             for lot in lots:
                 session.add(
@@ -1002,6 +1029,64 @@ class PortfolioRepository:
                 )
 
             session.commit()
+
+    @staticmethod
+    def _upsert_positions_in_session(
+        session: Any,
+        *,
+        account_id: int,
+        cost_method: str,
+        positions: Iterable[Dict[str, Any]],
+        valuation_currency: str,
+    ) -> None:
+        """Refresh the position cache by (symbol, market, currency), keeping row ids stable.
+
+        Read-side refreshes run on every snapshot/risk request; deleting and
+        re-inserting made ids change between page load and a later action such as
+        "sync to paper".  Ledger writes still clear the cache explicitly.
+        """
+        existing = {
+            (row.symbol, row.market, row.currency): row
+            for row in session.execute(
+                select(PortfolioPosition).where(
+                    and_(
+                        PortfolioPosition.account_id == account_id,
+                        PortfolioPosition.cost_method == cost_method,
+                    )
+                )
+            ).scalars().all()
+        }
+        seen = set()
+        for item in positions:
+            key = (item["symbol"], item["market"], item["currency"])
+            seen.add(key)
+            values = dict(
+                quantity=float(item["quantity"]),
+                avg_cost=float(item["avg_cost"]),
+                total_cost=float(item["total_cost"]),
+                last_price=float(item["last_price"]),
+                market_value_base=float(item["market_value_base"]),
+                unrealized_pnl_base=float(item["unrealized_pnl_base"]),
+                valuation_currency=valuation_currency,
+            )
+            row = existing.get(key)
+            if row is None:
+                session.add(PortfolioPosition(
+                    account_id=account_id,
+                    cost_method=cost_method,
+                    symbol=item["symbol"],
+                    market=item["market"],
+                    currency=item["currency"],
+                    **values,
+                ))
+                continue
+            for field, value in values.items():
+                setattr(row, field, value)
+            row.updated_at = datetime.now()
+        for key, row in existing.items():
+            if key not in seen:
+                session.delete(row)
+        session.flush()
 
     def _invalidate_account_cache_in_session(self, *, session: Any, account_id: int, from_date: date) -> None:
         session.execute(
@@ -1134,15 +1219,18 @@ class PortfolioRepository:
         lots: Iterable[Dict[str, Any]],
         valuation_currency: str,
     ) -> None:
-        """Atomically refresh position cache and daily snapshot in one transaction."""
+        """Atomically refresh position cache and daily snapshot in one transaction.
+
+        Position rows are upserted by (symbol, market, currency) so their ids stay
+        stable across refreshes; clients (e.g. "sync to paper") hold on to them.
+        """
         with self.db.get_session() as session:
-            session.execute(
-                delete(PortfolioPosition).where(
-                    and_(
-                        PortfolioPosition.account_id == account_id,
-                        PortfolioPosition.cost_method == cost_method,
-                    )
-                )
+            self._upsert_positions_in_session(
+                session,
+                account_id=account_id,
+                cost_method=cost_method,
+                positions=positions,
+                valuation_currency=valuation_currency,
             )
             session.execute(
                 delete(PortfolioPositionLot).where(
@@ -1152,24 +1240,6 @@ class PortfolioRepository:
                     )
                 )
             )
-
-            for item in positions:
-                session.add(
-                    PortfolioPosition(
-                        account_id=account_id,
-                        cost_method=cost_method,
-                        symbol=item["symbol"],
-                        market=item["market"],
-                        currency=item["currency"],
-                        quantity=float(item["quantity"]),
-                        avg_cost=float(item["avg_cost"]),
-                        total_cost=float(item["total_cost"]),
-                        last_price=float(item["last_price"]),
-                        market_value_base=float(item["market_value_base"]),
-                        unrealized_pnl_base=float(item["unrealized_pnl_base"]),
-                        valuation_currency=valuation_currency,
-                    )
-                )
 
             for lot in lots:
                 session.add(

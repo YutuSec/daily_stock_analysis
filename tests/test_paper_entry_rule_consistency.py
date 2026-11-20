@@ -16,31 +16,81 @@ def _plan(low, high):
     return SimpleNamespace(rules_json=json.dumps([{"type": "close_between", "low": low, "high": high}]))
 
 
-class MomentumFloorTestCase(unittest.TestCase):
-    def test_band_below_prior_close_allows_down_day_inside_band(self):
-        # 601728 on 2026-10-27: band 6.80-6.90, prior close 6.94
-        quote = SimpleNamespace(change_pct=-0.58, pre_close=6.94)
-        item = _svc()._factor_momentum(6.90, quote, [], plan=_plan(6.8, 6.9))
+def _trend_plan(low, high):
+    return SimpleNamespace(
+        rules_json=json.dumps([{"type": "close_between", "low": low, "high": high}]),
+        descriptive_conditions_json=json.dumps([
+            {"source": "paper_trading.strategy_setup", "setup_type": "trend_continuation"},
+        ]),
+    )
+
+
+def _f(domain, passed, **extra):
+    return {"domain": domain, "available": True, "passed": passed, "weight": 0.3, **extra}
+
+
+class MomentumRuleTestCase(unittest.TestCase):
+    def test_momentum_never_relaxes_below_zero(self):
+        # 603667 on 2026-11-12: bought at -0.70% because the floor had been relaxed.
+        quote = SimpleNamespace(change_pct=-0.70, pre_close=55.68)
+        item = _svc()._factor_momentum(55.29, quote, [], plan=_plan(54.9, 55.3))
+        self.assertFalse(item["passed"])
+        self.assertTrue(item["entry_band_below_prior_close"])
+
+    def test_band_at_or_above_prior_close_is_not_flagged(self):
+        quote = SimpleNamespace(change_pct=0.5, pre_close=10.0)
+        item = _svc()._factor_momentum(10.05, quote, [], plan=_plan(9.9, 10.2))
         self.assertTrue(item["passed"])
-        self.assertEqual(item["min_change_basis"], "entry_band_below_prior_close")
-        self.assertLess(item["min_change_pct"], -2.0)
-
-    def test_drop_below_band_floor_still_fails(self):
-        quote = SimpleNamespace(change_pct=-3.0, pre_close=6.94)
-        item = _svc()._factor_momentum(6.73, quote, [], plan=_plan(6.8, 6.9))
-        self.assertFalse(item["passed"])
-
-    def test_band_at_or_above_prior_close_keeps_non_negative_rule(self):
-        quote = SimpleNamespace(change_pct=-0.5, pre_close=10.0)
-        item = _svc()._factor_momentum(9.95, quote, [], plan=_plan(9.9, 10.2))
-        self.assertFalse(item["passed"])
-        self.assertEqual(item["min_change_basis"], "non_negative_session_change")
+        self.assertFalse(item["entry_band_below_prior_close"])
 
     def test_without_plan_behaviour_is_unchanged(self):
         svc = _svc()
         self.assertFalse(svc._factor_momentum(6.9, SimpleNamespace(change_pct=-0.5, pre_close=6.94), [])["passed"])
         self.assertTrue(svc._factor_momentum(7.0, SimpleNamespace(change_pct=0.9, pre_close=6.94), [])["passed"])
         self.assertFalse(svc._factor_momentum(7.6, SimpleNamespace(change_pct=9.5, pre_close=6.94), [])["passed"])
+
+
+class BandBelowPriorCloseAsPullbackTestCase(unittest.TestCase):
+    def setUp(self):
+        self.svc = PaperTradingService(repo=None)
+        self.plan = _trend_plan(6.8, 6.9)
+        self.momentum = _f("momentum", False, entry_band_below_prior_close=True)
+
+    def test_requires_pullback_confirmation_instead_of_momentum(self):
+        factors = [self.momentum, _f("trend", True), _f("support_confirmation", False), _f("shrinking_volume", False)]
+        result = self.svc._setup_confirmation_policy(self.plan, factors, mode="intraday")
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["setup_type"], "pullback")
+        self.assertEqual(result["declared_setup_type"], "trend_continuation")
+        self.assertEqual(result["setup_policy_override"], "trend_continuation_band_below_prior_close_as_pullback")
+        self.assertTrue(any(r.startswith("setup_alternative_confirmation_not_passed") for r in result["reasons"]))
+
+    def test_confirmed_pullback_can_enter(self):
+        factors = [self.momentum, _f("trend", True), _f("support_confirmation", True), _f("shrinking_volume", True)]
+        result = self.svc._setup_confirmation_policy(self.plan, factors, mode="intraday")
+        self.assertTrue(result["passed"], result["reasons"])
+
+    def test_band_above_prior_close_keeps_trend_continuation(self):
+        factors = [_f("momentum", False, entry_band_below_prior_close=False), _f("trend", True)]
+        result = self.svc._setup_confirmation_policy(self.plan, factors, mode="intraday")
+        self.assertEqual(result["setup_type"], "trend_continuation")
+        self.assertIn("setup_required_domain_not_passed:momentum", result["reasons"])
+
+
+class OpeningEntryWindowTestCase(unittest.TestCase):
+    def _phase(self, hh, mm, market="cn"):
+        from datetime import datetime
+        return SimpleNamespace(market=market, market_local_time=datetime(2026, 11, 12, hh, mm))
+
+    def test_first_15_minutes_block_new_entries(self):
+        self.assertIsNotNone(PaperTradingService._opening_entry_window_veto(self._phase(9, 33)))
+        self.assertIsNotNone(PaperTradingService._opening_entry_window_veto(self._phase(9, 44)))
+
+    def test_after_window_and_other_markets_are_allowed(self):
+        self.assertIsNone(PaperTradingService._opening_entry_window_veto(self._phase(9, 45)))
+        self.assertIsNone(PaperTradingService._opening_entry_window_veto(self._phase(13, 28)))
+        self.assertIsNone(PaperTradingService._opening_entry_window_veto(self._phase(9, 33, market="us")))
+
 
 
 class AddOnConditionScopeTestCase(unittest.TestCase):

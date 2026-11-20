@@ -110,6 +110,35 @@ class PortfolioServiceTestCase(unittest.TestCase):
             self._save_close(self.service._normalize_symbol(symbol), close_date or date(2026, 1, 3), close)
         return aid
 
+    def test_position_id_is_stable_across_snapshot_refreshes(self) -> None:
+        # "Sync to paper" sends the position_id it saw; a later refresh used to
+        # delete+reinsert every row and the sync failed with "not found".
+        aid = self.service.create_account(name="main", broker="manual", market="cn", base_currency="CNY")["id"]
+        self.service.record_cash_ledger(account_id=aid, event_date=date(2026, 1, 1), direction="in", amount=100000)
+        for symbol in ("600519", "601728"):
+            self.service.record_trade(
+                account_id=aid, symbol=symbol, trade_date=date(2026, 1, 2), side="buy",
+                quantity=100, price=10.0, market="cn", currency="CNY",
+            )
+
+        def ids():
+            snap = self.service.get_portfolio_snapshot(account_id=aid, as_of=date(2026, 1, 5), include_realtime=False)
+            return {p["symbol"]: p.get("position_id") for p in snap["accounts"][0]["positions"]}
+
+        first = ids()
+        second = ids()
+        self.assertEqual(first, second)
+        self.assertTrue(all(isinstance(v, int) for v in first.values()))
+
+        self.service.record_trade(
+            account_id=aid, symbol="600519", trade_date=date(2026, 1, 3), side="sell",
+            quantity=100, price=11.0, market="cn", currency="CNY",
+        )
+        third = ids()
+        self.assertEqual(set(third), {"601728"})
+        # A ledger write clears the cache on purpose; after that, reads are stable again.
+        self.assertEqual(ids(), third)
+
     def test_current_snapshot_uses_realtime_price_when_close_missing(self) -> None:
         today = date.today()
         account = self.service.create_account(name="Main", broker="Demo", market="cn", base_currency="CNY")

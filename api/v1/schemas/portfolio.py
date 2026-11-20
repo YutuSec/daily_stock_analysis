@@ -150,6 +150,7 @@ class PortfolioCorporateActionListResponse(BaseModel):
 
 
 class PortfolioPositionItem(BaseModel):
+    position_id: Optional[int] = None
     symbol: str
     market: str
     currency: str

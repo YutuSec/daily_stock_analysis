@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import type { PaperHolding, PaperPlan, PaperPosition, PaperRiskLock, PaperRiskSnapshot } from '../../../types/paperTrading';
-import { entryBandText, label } from '../labels';
+import { entryBandText, label, portfolioSyncText } from '../labels';
 import { PaperAccountOverview, type CurrencyTotals } from '../PaperAccountOverview';
 import { PaperLotsTable } from '../PaperLotsTable';
 import { PaperNoTradeFacts } from '../PaperNoTradeFacts';
@@ -137,6 +137,15 @@ describe('entryBandText', () => {
   });
 });
 
+describe('portfolioSyncText', () => {
+  it('shows the sync price as model baseline and the user cost for reference', () => {
+    expect(portfolioSyncText({ pnlBaseline: 'import_market_price', importPrice: 0.799, userCostBasis: 1.081 }, 'zh'))
+      .toBe('同步价 0.80（模型盈亏起点）· 原成本 1.08');
+    expect(portfolioSyncText({ pnlBaseline: 'user_cost_basis_legacy', importPrice: 1.081 }, 'zh')).toBe('旧版同步：按原成本开仓');
+    expect(portfolioSyncText(null, 'zh')).toBe('同步信息缺失');
+  });
+});
+
 describe('PaperPlansTable', () => {
   it('renders the entry band returned by the backend', () => {
     const plans: PaperPlan[] = [{ ...basePlan, id: 9, entryLow: 6.8, entryHigh: 6.9 }];
@@ -186,6 +195,19 @@ describe('PaperLotsTable', () => {
     expect(within(row).getByText('机会池')).toBeInTheDocument();
     expect(within(row).getByText('1 / 15交易日')).toBeInTheDocument();
     expect(within(row).getByText('CNY 50.00')).toHaveClass('text-success');
+  });
+
+  it('marks lots imported from the real portfolio with their sync baseline', () => {
+    const synced: PaperPosition = {
+      ...baseLot,
+      id: 11,
+      syncOrigin: 'portfolio_import',
+      portfolioSync: { pnlBaseline: 'import_market_price', importPrice: 6.63, userCostBasis: 6.873 },
+    };
+    render(<PaperLotsTable locale="zh" openLots={[synced]} openTotal={1} closedLots={[]} closedTotal={0} holdings={[]} />);
+    const row = screen.getByText('新奥股份').closest('tr') as HTMLElement;
+    expect(within(row).getByText('手动持仓同步')).toBeInTheDocument();
+    expect(within(row).getByText('同步价 6.63（模型盈亏起点）· 原成本 6.87')).toBeInTheDocument();
   });
 
   it('shows closed lots with realized PnL and a translated close reason instead of a live mark', () => {

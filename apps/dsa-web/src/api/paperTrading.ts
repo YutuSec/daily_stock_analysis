@@ -2,6 +2,23 @@ import apiClient from './index';
 import { toCamelCase } from './utils';
 import type { PaperAuctionObservation, PaperCapitalAccount, PaperCapitalAdjustment, PaperDispatch, PaperEvaluation, PaperHolding, PaperMonitorStatus, PaperObservation, PaperOperation, PaperPerformance, PaperPlan, PaperPosition, PaperReanalysisRequest, PaperReportPlanReconciliation, PaperResolution, PaperRiskEvent, PaperRiskLock, PaperRiskRevision, PaperRiskSnapshot, PaperSyncLink, PaperTradeEvent, PaperTradingScope } from '../types/paperTrading';
 
+/** 真实持仓减仓同步到模拟仓位的单条结果。 */
+export type PortfolioReductionSyncItem = {
+  paperPositionId: number;
+  sourceModel: string;
+  stockCode: string;
+  paperQuantity: number;
+  realQuantity?: number;
+  result: 'reduced' | 'closed' | 'in_sync' | 'skipped' | 'failed';
+  reason?: string;
+  reducedQuantity?: number;
+  price?: number;
+  priceSource?: string;
+  fees?: number;
+  realizedPnl?: number;
+  remainingQuantity?: number;
+};
+
 type ListResponse<T> = { total: number; items: T[] };
 type PageParams = { page?: number; limit?: number; scopeId?: string };
 type PlanParams = PageParams & { status?: string };
@@ -154,6 +171,12 @@ export const paperTradingApi = {
       idempotency_key: input.idempotencyKey,
     });
     return toCamelCase<ListMutationResponse<PaperSyncLink>>(response.data);
+  },
+  syncReductionsFromPortfolio: async (tradeDate: string): Promise<{ created: boolean; items: PortfolioReductionSyncItem[] }> => {
+    const response = await apiClient.post('/api/v1/paper-trading/sync/reductions-from-portfolio', {
+      trade_date: tradeDate,
+    });
+    return toCamelCase<{ created: boolean; items: PortfolioReductionSyncItem[] }>(response.data);
   },
   syncToPortfolio: async (input: PaperToPortfolioInput): Promise<MutationResponse<PaperSyncLink>> => {
     const response = await apiClient.post('/api/v1/paper-trading/sync/to-portfolio', {

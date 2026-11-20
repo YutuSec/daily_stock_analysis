@@ -231,6 +231,14 @@ export type PaperOperation = PaperPlan & {
   latestRiskRevisionIds?: number[];
 };
 
+export type PaperPortfolioSyncEvidence = {
+  pnlBaseline?: string | null;
+  importPrice?: number | null;
+  importPriceSource?: string | null;
+  userCostBasis?: number | null;
+  riskNotes?: string[];
+};
+
 export type PaperPosition = {
   id: number;
   sourceReportId: number;
@@ -289,6 +297,7 @@ export type PaperPosition = {
   syncStatus?: string | null;
   sourcePortfolioPositionId?: number | null;
   lastSyncedAt?: string | null;
+  portfolioSync?: PaperPortfolioSyncEvidence | null;
   stopLoss?: number | null;
   targetPrice?: number | null;
   sourcePlanStopLoss?: number | null;

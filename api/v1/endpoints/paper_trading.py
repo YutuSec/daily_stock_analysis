@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
-from datetime import datetime
-from typing import Any, Dict, Optional
+from datetime import date, datetime
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Security
 from fastapi.security import APIKeyCookie
+from pydantic import BaseModel
 
 from api.deps import get_runtime_scheduler_service
 from api.v1.schemas.common import ErrorResponse
@@ -787,6 +788,30 @@ def sync_from_portfolio(request: PaperPortfolioImportRequest) -> PaperSyncListRe
         raise _validation_error(exc) from exc
     except Exception as exc:
         raise _internal_error("Sync portfolio position to paper ledger failed", exc) from exc
+
+
+class PaperPortfolioReductionSyncRequest(BaseModel):
+    trade_date: date
+    source_models: Optional[List[str]] = None
+
+
+@router.post(
+    "/sync/reductions-from-portfolio",
+    response_model=PaperSyncListResponse,
+    responses={**AUTH_RESPONSE, 400: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
+    summary="把真实持仓的卖出/减仓同步到已导入的模拟仓位",
+)
+def sync_reductions_from_portfolio(request: PaperPortfolioReductionSyncRequest) -> PaperSyncListResponse:
+    try:
+        result = PaperTradingService.from_config().sync_portfolio_reductions_to_paper(
+            trade_date=request.trade_date,
+            source_models=request.source_models,
+        )
+        return PaperSyncListResponse(**result)
+    except ValueError as exc:
+        raise _validation_error(exc) from exc
+    except Exception as exc:
+        raise _internal_error("Sync portfolio reductions to paper ledger failed", exc) from exc
 
 
 @router.post(

@@ -380,6 +380,30 @@ def _deadline_exceeded(deadline: Optional[float]) -> bool:
     return deadline is not None and time.monotonic() >= deadline
 
 
+TRANSIENT_RETRY_BACKOFF_SECONDS: Tuple[float, ...] = (0.6, 1.5)
+_TRANSIENT_ERROR_NAMES = {
+    "ConnectionError",
+    "RemoteDisconnected",
+    "ConnectionResetError",
+    "ChunkedEncodingError",
+    "ProtocolError",
+    "ReadTimeout",
+    "ConnectTimeout",
+    "Timeout",
+}
+
+
+def _is_transient_connection_error(exc: BaseException) -> bool:
+    seen = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if type(current).__name__ in _TRANSIENT_ERROR_NAMES:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _publish_bundle_progress(
     callback: Optional[Callable[[Dict[str, Any]], None]],
     result: Dict[str, Any],
@@ -706,15 +730,22 @@ class AkshareFundamentalAdapter:
             fn = getattr(ak, func_name, None)
             if fn is None:
                 continue
-            try:
-                df = fn(**kwargs)
-                if isinstance(df, pd.Series):
-                    df = df.to_frame().T
-                if isinstance(df, pd.DataFrame) and not df.empty:
-                    return df, func_name, errors
-            except Exception as exc:
-                errors.append(f"{func_name}:{type(exc).__name__}")
-                continue
+            for attempt, backoff in enumerate((*TRANSIENT_RETRY_BACKOFF_SECONDS, None)):
+                try:
+                    df = fn(**kwargs)
+                    if isinstance(df, pd.Series):
+                        df = df.to_frame().T
+                    if isinstance(df, pd.DataFrame) and not df.empty:
+                        return df, func_name, errors
+                    break
+                except Exception as exc:
+                    # 东方财富接口偶发主动断开连接：只对连接类错误做短退避重试，其它错误立即换下一个候选。
+                    if backoff is not None and _is_transient_connection_error(exc) and not _deadline_exceeded(deadline):
+                        time.sleep(backoff)
+                        continue
+                    suffix = f"x{attempt + 1}" if attempt else ""
+                    errors.append(f"{func_name}:{type(exc).__name__}{suffix}")
+                    break
         return None, None, errors
 
     def _call_current_row_candidates(
