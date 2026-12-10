@@ -1451,6 +1451,45 @@ def _run_paper_trading_opening_auction_if_enabled(config: Config) -> None:
     _run_paper_trading_opening_confirmation_if_enabled(config)
 
 
+# 行情数据源主机：用于定时批次开跑前的网络自检（只做 TCP 连接，不发请求）。
+_MARKET_DATA_PROBE_HOSTS: Tuple[Tuple[str, int], ...] = (
+    ("qt.gtimg.cn", 443),
+    ("push2his.eastmoney.com", 443),
+    ("hq.sinajs.cn", 443),
+)
+
+
+def _market_data_network_ok(attempts: int = 3, wait_seconds: float = 20.0) -> bool:
+    """任一行情主机可连即视为网络正常；全部不通时短暂重试。"""
+    import socket
+
+    for attempt in range(attempts):
+        for host, port in _MARKET_DATA_PROBE_HOSTS:
+            try:
+                with socket.create_connection((host, port), timeout=5):
+                    return True
+            except OSError as exc:
+                logger.warning("行情网络自检失败: %s:%s (%s/%s) %s", host, port, attempt + 1, attempts, exc)
+        if attempt < attempts - 1:
+            time.sleep(wait_seconds)
+    return False
+
+
+def _alert_market_data_network_down() -> None:
+    """尽力发送告警；容器整体断网时告警本身也可能发不出去，只记录日志。"""
+    message = (
+        "【系统告警】行情数据源全部无法连接，本轮定时分析已跳过。\n"
+        "常见原因：Docker 网络异常或代理 TUN 模式接管了网络。"
+        "请检查后重启 Docker；网络恢复后下一轮会自动补上漏掉的异动股票。"
+    )
+    try:
+        from src.notification import NotificationService
+
+        NotificationService().send(message, route_type="system_error", severity="error")
+    except Exception as exc:  # pragma: no cover - best effort
+        logger.error("行情网络告警发送失败: %s", exc)
+
+
 def run_scheduled_analysis(
     config: Config,
     args: argparse.Namespace,
@@ -1467,6 +1506,11 @@ def run_scheduled_analysis(
         build_model_scoped_config,
         list_analysis_models,
     )
+
+    if not getattr(args, "force_run", False) and not _market_data_network_ok():
+        logger.error("行情数据源全部无法连接，跳过本轮定时分析，避免逐只股票空等超时")
+        _alert_market_data_network_down()
+        return False
 
     failures: List[str] = []
     models = [None]

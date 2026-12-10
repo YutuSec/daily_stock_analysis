@@ -239,3 +239,25 @@ class TestCapitalFlowTransientRetry(unittest.TestCase):
         self.assertIsNone(df)
         self.assertEqual(calls["n"], 1)
         self.assertEqual(errors, ["stock_individual_fund_flow:KeyError"])
+
+
+class TestEntryTimingPrompt(unittest.TestCase):
+    def test_spike_facts_and_constraint_rendered(self):
+        import pandas as pd
+        closes = [20.0 - 0.08 * i for i in range(100)] + [12.1 + 0.08 * i for i in range(20)]
+        frame = pd.DataFrame({
+            "date": pd.bdate_range(end="2026-06-30", periods=len(closes)),
+            "close": closes, "high": [c * 1.01 for c in closes], "low": [c * 0.99 for c in closes],
+            "volume": [1_000_000] * len(closes),
+        })
+        facts = StockAnalysisPipeline._entry_timing_facts("600001", frame)
+        self.assertTrue(facts["medium_down_short_spike"])
+        from src.analyzer import GeminiAnalyzer
+        section = GeminiAnalyzer._format_entry_timing_section(facts)
+        self.assertIn("入场时机", section)
+        self.assertIn("中期下跌中的短期急拉", section)
+
+    def test_missing_bars_yield_no_section(self):
+        from src.analyzer import GeminiAnalyzer
+        self.assertIsNone(StockAnalysisPipeline._entry_timing_facts("600001", None))
+        self.assertEqual(GeminiAnalyzer._format_entry_timing_section(None), "")

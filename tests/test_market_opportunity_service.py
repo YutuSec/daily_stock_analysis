@@ -4414,3 +4414,66 @@ def test_followup_not_deferred_on_normal_regime(isolated_db):
     result = service._materialize_due_followup_runs(market="cn", current_time=datetime(2026, 9, 8, 15, 20))
     assert result["deferred"] == 0
     assert len(result["runs"]) == 1
+
+
+def _metrics_for(closes, *, code="600001", volumes=None):
+    service = MarketOpportunityService(config=_service_config(paper_trading_style="short_swing"))
+    n = len(closes)
+    bars = pd.DataFrame({
+        "date": pd.bdate_range(end="2026-06-30", periods=n),
+        "close": closes,
+        "open": closes,
+        "high": [c * 1.01 for c in closes],
+        "low": [c * 0.99 for c in closes],
+        "volume": volumes or [1_000_000] * n,
+        "amount": [200_000_000] * n,
+    })
+    return service._candidate_metrics(
+        bars,
+        benchmark_bars=bars.assign(close=10.0),
+        style_context=service._candidate_style_context(market="cn", stock_code=f"{code}.SH"),
+        stock_code=code,
+    )
+
+
+def test_score_uses_proximity_to_period_high_not_20d_strength():
+    near_high = _metrics_for([10 * 1.002 ** i for i in range(120)])
+    far_below = _metrics_for([20.0] * 60 + [14.0 + 0.01 * i for i in range(60)])
+    assert near_high["components"]["ranking_policy"] == "high-proximity-v1"
+    assert near_high["high_proximity_score"] > 18
+    assert far_below["high_proximity_score"] < near_high["high_proximity_score"]
+    # 20-day strength is still recorded for audit but no longer scored.
+    assert "relative_strength" in far_below["components"]
+
+
+def test_recent_limit_up_and_volume_surge_are_penalised():
+    calm = _metrics_for([10 * 1.002 ** i for i in range(120)])
+    spiky_closes = [10 * 1.002 ** i for i in range(117)]
+    spiky_closes += [spiky_closes[-1] * 1.10, spiky_closes[-1] * 1.21, spiky_closes[-1] * 1.25]
+    spiky = _metrics_for(spiky_closes, volumes=[1_000_000] * 115 + [3_000_000] * 5)
+    assert calm["spike_penalty"] == 0
+    evidence = spiky["components"]["spike_evidence"]
+    assert evidence["limit_up_last_5"] is True and evidence["volume_surge_flag"] is True
+    assert spiky["spike_penalty"] == 15.0
+
+
+def test_medium_down_short_spike_is_not_selected_for_analysis():
+    service = MarketOpportunityService(config=_service_config(market_opportunity_min_20d_avg_amount_cny=0, paper_trading_style="short_swing"))
+    closes = [20.0 - 0.08 * i for i in range(100)] + [12.1 + 0.08 * i for i in range(20)]
+    bars = pd.DataFrame({
+        "date": pd.bdate_range(end="2026-06-30", periods=120),
+        "close": closes, "open": closes,
+        "high": [c * 1.01 for c in closes], "low": [c * 0.99 for c in closes],
+        "volume": 1_000_000, "amount": 200_000_000,
+    })
+    service._daily_bars = MagicMock(return_value=bars)
+    service._benchmark_bars = MagicMock(return_value=bars.assign(close=10.0))
+    candidate = service._score_candidate(
+        constituent={"code": "600001", "exchange": "sh", "symbol": "600001.SH", "name": "测试"},
+        theme={"theme_key": "industry:test", "theme_name": "test", "score": 100},
+        trade_date=date(2026, 6, 30), policy=service._policy(), threshold=0,
+    )
+    components = candidate["score_components"]
+    assert components["ret60_pct"] < 0 and components["ret20_pct"] >= 10
+    assert candidate["status"] != "selected"
+    assert "medium_down_short_spike" in candidate["rejection_reasons"]

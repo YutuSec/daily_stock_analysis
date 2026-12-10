@@ -359,3 +359,26 @@ def test_watch_between_buys_still_breaks_confirmation_even_with_deferral_record(
     adjudicate(ledger, service, date(2026, 9, 8), action="watch")
     result = adjudicate_followup(ledger, service, date(2026, 9, 9), _followup_snapshot(["2026-09-08"]))
     assert not result["plan_authorized"]
+
+
+def _adjudicate_style(db, service, day, style):
+    rid, sid = report_signal(db, day)
+    with db.get_session() as session, patch(
+        "src.services.paper_trading_service.utc_naive_now",
+        return_value=datetime.combine(day, datetime.min.time()).replace(hour=8),
+    ):
+        report, signal = session.get(AnalysisHistory, rid), session.get(DecisionSignalRecord, sid)
+        return service._evaluate_strategy_thesis_transition(
+            report=report, signal=signal, source_model="audit-model", market="cn",
+            stock_code="002714", stock_name="测试", trading_style=style, raw_action="buy",
+            raw_report={}, entry_low=100, entry_high=101, stop_loss=95, target_price=120,
+            initial_executable=True, invalid_reasons=[], report_created_at=report.created_at,
+        )
+
+
+def test_short_swing_needs_one_confirmation_session_position_keeps_two(ledger):
+    service = PaperTradingService(repo=PaperTradingRepository(ledger))
+    short = _adjudicate_style(ledger, service, date(2026, 9, 7), "short_swing")
+    assert short["plan_authorized"] and short["confirmation_count"] == 1
+    assert service._entry_confirmation_sessions_for_style("position") == 2
+    assert service._entry_confirmation_sessions_for_style("trend") == 2

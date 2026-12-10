@@ -234,3 +234,45 @@ def test_preserves_watchlist_order_and_summary():
 
 def test_trading_days_since_unknown_market_returns_none():
     assert tiering._trading_days_since(date(2026, 10, 9), TODAY, "zz") is None
+
+
+class _FakeDbWithBars(_FakeDb):
+    def __init__(self, last_analyzed=None, bars=None):
+        super().__init__(last_analyzed)
+        self.bars = dict(bars or {})
+
+    def get_data_range(self, code, start, end):
+        return [SimpleNamespace(date=d, close=c) for d, c in self.bars.get(code, []) if start <= d <= end]
+
+
+def test_missed_big_move_since_last_analysis_is_analyzed_next_day():
+    # 512480: analysed 10-12 after a +10% day; 10-13 +10% was never analysed
+    # (network outage); 10-14 itself is quiet.  Must still be analysed.
+    db = _FakeDbWithBars(
+        {"512480.SH": _recent(date(2026, 10, 12))},
+        {"512480": [(date(2026, 10, 12), 0.766), (date(2026, 10, 13), 0.843), (date(2026, 10, 14), 0.837)]},
+    )
+    fetcher = _FakeFetcher({"512480": _quote(-0.7, 0.9)})
+
+    result = _run(["512480.SH"], db=db, fetcher=fetcher)
+
+    assert result.to_analyze == ["512480.SH"]
+    assert result.reasons["512480.SH"] == "missed_anomaly_since_last_analysis"
+
+
+def test_cumulative_move_since_last_analysis_triggers_even_without_single_big_day():
+    db = _FakeDbWithBars(
+        {"600879.SH": _recent(date(2026, 10, 12))},
+        {"600879.SH": [(date(2026, 10, 12), 10.0), (date(2026, 10, 13), 10.25), (date(2026, 10, 14), 10.45)]},
+    )
+    result = _run(["600879.SH"], db=db, fetcher=_FakeFetcher({"600879": _quote(1.9, 1.0)}))
+    assert result.reasons["600879.SH"] == "missed_anomaly_since_last_analysis"
+
+
+def test_small_moves_since_last_analysis_still_skip():
+    db = _FakeDbWithBars(
+        {"600879.SH": _recent(date(2026, 10, 12))},
+        {"600879": [(date(2026, 10, 12), 10.0), (date(2026, 10, 13), 10.1), (date(2026, 10, 14), 10.05)]},
+    )
+    result = _run(["600879.SH"], db=db, fetcher=_FakeFetcher({"600879.SH": _quote(-0.5, 1.0)}))
+    assert result.skipped == ["600879.SH"]

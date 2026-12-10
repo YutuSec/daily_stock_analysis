@@ -14,7 +14,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, desc, func, or_, select, text, update
+from sqlalchemy import and_, case, desc, func, or_, select, text, update
 from sqlalchemy import event as sa_event
 from sqlalchemy.exc import IntegrityError
 
@@ -50,9 +50,13 @@ from src.services.opportunity_market_risk_policy import (
 )
 from src.services.paper_symbol_identity import canonical_paper_identity, stock_daily_variants
 from src.services.paper_strategy_policy import (
+    ENTRY_TIMING_POLICY_VERSION,
     POLICY_VERSION as PAPER_STRATEGY_POLICY_VERSION,
     entry_geometry_guard,
+    extension_atr_units,
+    is_medium_down_short_spike,
     plan_holding_sessions_for_horizon,
+    recent_spike_evidence,
     setup_contract,
     setup_factor_policy,
     validate_risk_revision_geometry,
@@ -61,6 +65,7 @@ from src.utils.sniper_points import parse_sniper_value
 from src.storage import (
     AnalysisHistory,
     AnalysisReportExecutionIntent,
+    BacktestResult,
     DailyMarketRegime,
     DecisionSignalRecord,
     MarketOpportunityCandidate,
@@ -172,6 +177,8 @@ TRADING_STYLE_SETTINGS = {
         "min_risk_reward": 1.3,
         "recommended_intraday_interval_minutes": 3,
         "plan_refresh_cadence_sessions": 1,
+        # 短线信号几天内衰减：机会池历史显示第 2 天进场比第 1 天差约 3 个百分点，只要 1 个交易日确认。
+        "entry_confirmation_sessions": 1,
         "entry_leg_limit": 2,
         "add_limit": 1,
         "llm_event_cooldown_minutes": 90,
@@ -333,6 +340,9 @@ class PaperTradingService:
         trading_style_overrides: Optional[Mapping[str, Any]] = None,
         strategy_thesis_enabled: bool = True,
         strategy_entry_confirmation_sessions: int = STRATEGY_ENTRY_CONFIRMATION_SESSIONS,
+        entry_spike_ret20_pct: float = 10.0,
+        entry_extension_atr: float = 2.0,
+        entry_extension_pilot_fraction: float = 0.34,
         strategy_flip_confirmation_sessions: int = STRATEGY_FLIP_CONFIRMATION_SESSIONS,
         plan_compensation_enabled: bool = True,
         plan_compensation_lookback_days: int = 30,
@@ -395,6 +405,9 @@ class PaperTradingService:
         self.trading_style_settings = dict(TRADING_STYLE_SETTINGS[self.trading_style])
         self.strategy_thesis_enabled = bool(strategy_thesis_enabled)
         self.strategy_entry_confirmation_sessions = max(1, int(strategy_entry_confirmation_sessions))
+        self.entry_spike_ret20_pct = float(entry_spike_ret20_pct)
+        self.entry_extension_atr = max(0.0, float(entry_extension_atr))
+        self.entry_extension_pilot_fraction = min(1.0, max(0.05, float(entry_extension_pilot_fraction)))
         self.strategy_flip_confirmation_sessions = max(1, int(strategy_flip_confirmation_sessions))
         self.intraday_min_risk_reward = max(0.0, float(intraday_min_risk_reward))
         self.default_holding_sessions = int(self.trading_style_settings["default_holding_sessions"])
@@ -467,6 +480,9 @@ class PaperTradingService:
                 "paper_trading_strategy_entry_confirmation_sessions",
                 STRATEGY_ENTRY_CONFIRMATION_SESSIONS,
             ),
+            entry_spike_ret20_pct=float(getattr(config, "entry_spike_ret20_pct", 10.0) or 10.0),
+            entry_extension_atr=float(getattr(config, "entry_extension_atr", 2.0) or 0.0),
+            entry_extension_pilot_fraction=float(getattr(config, "entry_extension_pilot_fraction", 0.34) or 0.34),
             strategy_flip_confirmation_sessions=getattr(
                 config,
                 "paper_trading_strategy_flip_confirmation_sessions",
@@ -1635,7 +1651,7 @@ class PaperTradingService:
                 confirmation_count = len(confirmation_dates)
                 contradiction_dates = []
                 contradiction_count = 0
-                required = self.strategy_entry_confirmation_sessions
+                required = self._entry_confirmation_sessions_for_style(trading_style)
                 if (
                     not has_open_position
                     and thesis is not None
@@ -5145,10 +5161,74 @@ class PaperTradingService:
                 6,
             ),
             "normalized_notional_per_position": self.normalized_notional,
+            "win_rate_breakdown": self._win_rate_breakdown(model),
         }
         if model is None:
             result["models"] = [self.performance(item) for item in self.repo.performance_models()]
         return result
+
+    def _win_rate_breakdown(self, model: Optional[str]) -> Dict[str, Any]:
+        """把“胜率”拆开：模型自主成交 / 手动同步持仓 / 报告买入命中 / 观望判断正确率。
+
+        观望的“胜”是没涨（躲过下跌），大盘下跌期会把混合胜率抬得很好看，所以单列。
+        报告口径来自 v2 回测（10 日窗口，不论是否成交）。
+        """
+
+        def rate(wins: int, losses: int) -> Optional[float]:
+            return round(wins * 100.0 / (wins + losses), 2) if wins + losses else None
+
+        breakdown: Dict[str, Any] = {}
+        try:
+            with self.db.get_session() as session:
+                query = select(
+                    PaperPosition.sync_origin,
+                    func.count(PaperPosition.id),
+                    func.coalesce(func.sum(case((PaperPosition.realized_pnl > 0, 1), else_=0)), 0),
+                    func.coalesce(func.sum(case((PaperPosition.realized_pnl < 0, 1), else_=0)), 0),
+                    func.coalesce(func.sum(PaperPosition.realized_pnl), 0.0),
+                ).where(PaperPosition.status == "closed").group_by(PaperPosition.sync_origin)
+                if model:
+                    query = query.where(PaperPosition.source_model == model)
+                buckets = {"model_trades": [0, 0, 0, 0.0], "synced_holdings": [0, 0, 0, 0.0]}
+                for origin, count, wins, losses, pnl in session.execute(query).all():
+                    key = "synced_holdings" if origin == "portfolio_import" else "model_trades"
+                    bucket = buckets[key]
+                    bucket[0] += int(count or 0); bucket[1] += int(wins or 0)
+                    bucket[2] += int(losses or 0); bucket[3] += float(pnl or 0.0)
+                for key, (count, wins, losses, pnl) in buckets.items():
+                    breakdown[key] = {
+                        "closed": count, "wins": wins, "losses": losses,
+                        "win_rate_pct": rate(wins, losses), "realized_pnl": round(pnl, 2),
+                    }
+
+                report_query = (
+                    select(BacktestResult.operation_advice, BacktestResult.outcome, func.count(BacktestResult.id))
+                    .join(AnalysisHistory, AnalysisHistory.id == BacktestResult.analysis_history_id)
+                    .where(BacktestResult.engine_version == "v2", BacktestResult.eval_status == "completed")
+                    .group_by(BacktestResult.operation_advice, BacktestResult.outcome)
+                )
+                if model:
+                    report_query = report_query.where(AnalysisHistory.model_used == model)
+                tallies = {"report_buy": [0, 0, 0], "report_watch": [0, 0, 0]}
+                for advice, outcome, count in session.execute(report_query).all():
+                    text_value = str(advice or "")
+                    if "买入" in text_value or "加仓" in text_value:
+                        key = "report_buy"
+                    elif "观望" in text_value or "等待" in text_value:
+                        key = "report_watch"
+                    else:
+                        continue
+                    slot = {"win": 0, "loss": 1}.get(str(outcome or ""), 2)
+                    tallies[key][slot] += int(count or 0)
+                for key, (wins, losses, neutral) in tallies.items():
+                    breakdown[key] = {
+                        "evaluated": wins + losses + neutral, "wins": wins, "losses": losses, "neutral": neutral,
+                        "win_rate_pct": rate(wins, losses), "window_days": 10,
+                    }
+        except Exception as exc:  # pragma: no cover - reporting must not break performance
+            logger.warning("win rate breakdown unavailable: %s", exc)
+            breakdown["error"] = type(exc).__name__
+        return breakdown
 
     def _performance_valuation(self, *, model: Optional[str]) -> Dict[str, Any]:
         current_time = datetime.now(timezone.utc)
@@ -9218,6 +9298,8 @@ class PaperTradingService:
         risk_reward = self._risk_reward_ratio(plan.stop_loss, plan.target_price, price, price)
         evidence["setup_confirmation_policy"] = setup_check
         evidence["risk_reward"] = risk_reward
+        entry_timing = self._entry_timing(plan, price, prior_bars)
+        evidence["entry_timing"] = entry_timing
         evidence["composite_score"] = round(composite, 6)
         evidence["factors_available"] = setup_check.get("factors_available", 0)
         evidence["factors_passed"] = setup_check.get("factors_passed", 0)
@@ -9227,6 +9309,8 @@ class PaperTradingService:
             reasons.extend(str(reason) for reason in setup_check.get("reasons") or [])
         if risk_reward is None or risk_reward < self.intraday_min_risk_reward:
             reasons.append("risk_reward_below_policy")
+        if entry_timing["exclude"]:
+            reasons.append("medium_down_short_spike")
         selected_leg = None
         if not reasons:
             selected_leg, leg_reason = self._select_entry_leg_for_fill(
@@ -9564,6 +9648,9 @@ class PaperTradingService:
                     budget_snapshot = self._ensure_plan_budget_snapshot(db_plan, account)
                     leg_allocation_fraction = float(selected_leg.get("allocation_fraction") or 1.0)
                     execution_allocation_fraction = leg_allocation_fraction / float(max_executions)
+                    timing = evidence.get("entry_timing") if isinstance(evidence, Mapping) else None
+                    if isinstance(timing, Mapping):
+                        execution_allocation_fraction *= float(timing.get("allocation_multiplier") or 1.0)
                     market_policy_decision = self._market_policy_decision_in_session(
                         session,
                         account=account,
@@ -11130,7 +11217,9 @@ class PaperTradingService:
                         price=price,
                         stop_loss=db_plan.stop_loss,
                         market=db_plan.market,
-                        allocation_fraction=float(legacy_leg.get("allocation_fraction") or 1.0),
+                        allocation_fraction=float(legacy_leg.get("allocation_fraction") or 1.0) * float(
+                            ((evidence.get("policy") or {}).get("entry_timing") or {}).get("allocation_multiplier") or 1.0
+                        ),
                         existing_holding=False,
                         allocation_budget=db_plan.plan_allocation_budget,
                         risk_budget=db_plan.plan_risk_budget,
@@ -11903,6 +11992,47 @@ class PaperTradingService:
             "setup_policy_override": policy_override,
         }
 
+    def _entry_confirmation_sessions_for_style(self, trading_style: Optional[str]) -> int:
+        """风格设置里的确认天数优先（短线 1 天），否则用全局配置。"""
+
+        settings = TRADING_STYLE_SETTINGS.get(str(trading_style or ""), {})
+        try:
+            value = int(settings.get("entry_confirmation_sessions") or 0)
+        except (TypeError, ValueError):
+            value = 0
+        return max(1, value) if value > 0 else self.strategy_entry_confirmation_sessions
+
+    def _entry_timing(self, plan, price: float, prior_bars) -> Dict[str, Any]:
+        """入场时机：中期下跌中的急拉不买；延伸过度或近期单日暴涨只开试探仓。"""
+
+        complete = [bar for bar in prior_bars if self._bar_complete(bar)]
+        closes = [float(bar["close"]) for bar in complete] + [float(price)]
+        highs = [float(bar["high"]) for bar in complete]
+        lows = [float(bar["low"]) for bar in complete]
+        volumes = [float(bar["volume"]) for bar in complete]
+        ret20 = (closes[-1] / closes[-21] - 1.0) * 100.0 if len(closes) >= 21 else None
+        ret60 = (closes[-1] / closes[-61] - 1.0) * 100.0 if len(closes) >= 61 else None
+        exclude = is_medium_down_short_spike(ret60, ret20, spike_ret20_pct=self.entry_spike_ret20_pct)
+        spike = recent_spike_evidence(closes, volumes, stock_code=getattr(plan, "stock_code", ""))
+        extension = extension_atr_units(closes[:-1], highs, lows, price=float(price))
+        extended = bool(
+            self.entry_extension_atr > 0 and extension is not None and extension >= self.entry_extension_atr
+        )
+        pilot = extended or bool(spike.get("max_gain_flag"))
+        return {
+            "policy_version": ENTRY_TIMING_POLICY_VERSION,
+            "ret20_pct": round(ret20, 4) if ret20 is not None else None,
+            "ret60_pct": round(ret60, 4) if ret60 is not None else None,
+            "exclude": exclude,
+            "exclude_reason": "medium_down_short_spike" if exclude else None,
+            "extension_atr": round(extension, 4) if extension is not None else None,
+            "extension_threshold_atr": self.entry_extension_atr,
+            "extended": extended,
+            "spike_evidence": spike,
+            "allocation_multiplier": self.entry_extension_pilot_fraction if pilot else 1.0,
+            "sizing_mode": "pilot" if pilot else "full",
+        }
+
     def _entry_policy(self, plan, current, prior_bars, *, mode: str) -> Dict[str, Any]:
         factors = self._intraday_factor_domains(plan, float(current["close"]), None, prior_bars)
         if mode == "eod":
@@ -11918,9 +12048,12 @@ class PaperTradingService:
             factors.extend(self._setup_factor_domains(plan, float(current["close"]), current, complete, quote=None, mode="eod"))
         setup_check = self._setup_confirmation_policy(plan, factors, mode=mode)
         risk_reward = self._plan_risk_reward_ratio(plan, current["close"], current["close"])
+        entry_timing = self._entry_timing(plan, float(current["close"]), prior_bars)
         reasons: List[str] = []
         if not setup_check.get("passed"):
             reasons.extend(str(reason) for reason in setup_check.get("reasons") or [])
+        if entry_timing["exclude"]:
+            reasons.append("medium_down_short_spike")
         if risk_reward is None or risk_reward < self.intraday_min_risk_reward:
             reasons.append("risk_reward_below_policy")
         return {
@@ -11941,6 +12074,7 @@ class PaperTradingService:
             "setup_type": setup_check.get("setup_type"),
             "setup_confirmation_policy": setup_check,
             "setup_factor_policy": dict(setup_check.get("setup_factor_policy") or {}),
+            "entry_timing": entry_timing,
         }
 
     def _current_from_quote(self, price, quote) -> Dict[str, Any]:

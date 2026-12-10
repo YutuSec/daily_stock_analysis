@@ -16,7 +16,7 @@
 
 import logging
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
@@ -199,6 +199,7 @@ def select_scheduled_codes(
             db=db,
             today=today,
             refresh_days=refresh_days,
+            anomaly_pct=anomaly_pct,
         )
         if reason is None:
             pending.append(code)
@@ -232,6 +233,7 @@ def _classify_without_quote(
     db: Any,
     today: date,
     refresh_days: int,
+    anomaly_pct: float = 4.0,
 ) -> Optional[str]:
     """规则 1/2：持仓计划与刷新间隔。命中返回分析原因，未命中返回 None（待查异动）。"""
 
@@ -254,7 +256,52 @@ def _classify_without_quote(
             return "refresh_due"
     elif trading_days >= refresh_days:
         return "refresh_due"
+    if _missed_anomaly_since(db, code, plain_code, last_analysis_date, today, anomaly_pct):
+        return "missed_anomaly_since_last_analysis"
     return None
+
+
+def _missed_anomaly_since(
+    db: Any,
+    code: str,
+    plain_code: str,
+    last_date: date,
+    today: date,
+    anomaly_pct: float,
+) -> bool:
+    """上次分析之后，本地日线里是否出现过异动：任一日涨跌幅或累计涨跌幅 ≥ 阈值。
+
+    异动检查原本只看当天行情，若大涨/大跌那天恰好没分析成（断网、重启），
+    第二天就再也不会触发。读不到日线时返回 False，交给当天行情判断。
+    """
+    reader = getattr(db, "get_data_range", None)
+    if reader is None:
+        return False
+    closes: Dict[date, float] = {}
+    for candidate in {code, plain_code, f"{plain_code}.SH", f"{plain_code}.SZ"}:
+        try:
+            rows = reader(candidate, last_date - timedelta(days=14), today) or []
+        except Exception as e:
+            logger.warning("自选分级: 读取日线异常(fail-open): code=%s err=%s", candidate, e)
+            continue
+        for row in rows:
+            close = _as_float(getattr(row, "close", None))
+            row_date = getattr(row, "date", None)
+            if close and close > 0 and isinstance(row_date, date):
+                closes.setdefault(row_date, close)
+    dates = sorted(closes)
+    base_dates = [d for d in dates if d <= last_date]
+    later = [d for d in dates if d > last_date]
+    if not base_dates or not later:
+        return False
+    previous = closes[base_dates[-1]]
+    base = previous
+    for day in later:
+        close = closes[day]
+        if abs(close / previous - 1) * 100 >= anomaly_pct:
+            return True
+        previous = close
+    return abs(previous / base - 1) * 100 >= anomaly_pct
 
 
 def _fetch_quotes(fetcher_manager: Any, codes: List[str]) -> Dict[str, Any]:

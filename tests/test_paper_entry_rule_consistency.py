@@ -126,3 +126,41 @@ class AddOnConditionScopeTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _bars(closes, volumes=None):
+    from datetime import date, timedelta
+    start = date(2026, 6, 1)
+    return [
+        {"date": start + timedelta(days=i), "open": c, "high": c * 1.01, "low": c * 0.99, "close": c,
+         "volume": (volumes or [1_000_000] * len(closes))[i], "is_complete": True}
+        for i, c in enumerate(closes)
+    ]
+
+
+class EntryTimingTestCase(unittest.TestCase):
+    def setUp(self):
+        self.svc = PaperTradingService(repo=None)
+        self.plan = SimpleNamespace(stock_code="600001", rules_json="[]")
+
+    def test_medium_down_short_spike_is_excluded(self):
+        closes = [20.0 - 0.08 * i for i in range(100)] + [12.1 + 0.08 * i for i in range(20)]
+        timing = self.svc._entry_timing(self.plan, closes[-1] * 1.005, _bars(closes))
+        self.assertTrue(timing["exclude"])
+        self.assertEqual(timing["exclude_reason"], "medium_down_short_spike")
+
+    def test_steady_uptrend_gets_full_size(self):
+        closes = [10 * 1.002 ** i for i in range(120)]
+        timing = self.svc._entry_timing(self.plan, closes[-1], _bars(closes))
+        self.assertFalse(timing["exclude"])
+        self.assertEqual(timing["sizing_mode"], "full")
+        self.assertEqual(timing["allocation_multiplier"], 1.0)
+
+    def test_recent_limit_up_or_extension_opens_pilot_only(self):
+        closes = [10 * 1.002 ** i for i in range(117)]
+        closes += [closes[-1] * 1.10, closes[-1] * 1.12, closes[-1] * 1.13]
+        timing = self.svc._entry_timing(self.plan, closes[-1], _bars(closes))
+        self.assertFalse(timing["exclude"])
+        self.assertEqual(timing["sizing_mode"], "pilot")
+        self.assertAlmostEqual(timing["allocation_multiplier"], 0.34)
+        self.assertTrue(timing["spike_evidence"]["max_gain_flag"] or timing["extended"])

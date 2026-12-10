@@ -726,6 +726,7 @@ class StockAnalysisPipeline:
                 if skill_evidence is not None and skill_routing is not None:
                     skill_routing["evidence_summary"] = skill_evidence.get("raw")
                     skill_routing["evidence_sufficient"] = skill_evidence.get("sufficient")
+            entry_timing = self._entry_timing_facts(code, trend_bars_df)
 
             if use_agent:
                 logger.info(f"{stock_name}({code}) 启用 Agent 模式进行分析")
@@ -871,6 +872,8 @@ class StockAnalysisPipeline:
                 enhanced_context["skill_evidence"] = skill_evidence
             if prior_verdicts:
                 enhanced_context["prior_verdicts"] = prior_verdicts
+            if entry_timing:
+                enhanced_context["entry_timing"] = entry_timing
             if holding_stop_floor:
                 enhanced_context["holding_stop_floor"] = holding_stop_floor["stop_loss"]
 
@@ -3238,6 +3241,43 @@ class StockAnalysisPipeline:
             "holding_since": real.get("holding_since") or merged.get("earliest_opened_on"),
         })
         return merged
+
+    @staticmethod
+    def _entry_timing_facts(code: str, bars_df: Optional[pd.DataFrame]) -> Optional[Dict[str, Any]]:
+        """入场时机的量化事实（与模拟交易入场闸门同一套规则），供提示词使用；失败时不影响分析。"""
+
+        if bars_df is None or getattr(bars_df, "empty", True) or "close" not in bars_df:
+            return None
+        try:
+            from src.services.paper_strategy_policy import (
+                extension_atr_units,
+                is_medium_down_short_spike,
+                recent_spike_evidence,
+            )
+
+            frame = bars_df.sort_values("date") if "date" in bars_df else bars_df
+            closes = [float(v) for v in pd.to_numeric(frame["close"], errors="coerce").dropna().tolist()]
+            if len(closes) < 21:
+                return None
+            highs = pd.to_numeric(frame.get("high", frame["close"]), errors="coerce").tolist()
+            lows = pd.to_numeric(frame.get("low", frame["close"]), errors="coerce").tolist()
+            volumes = pd.to_numeric(frame["volume"], errors="coerce").tolist() if "volume" in frame else None
+            ret20 = (closes[-1] / closes[-21] - 1) * 100
+            ret60 = (closes[-1] / closes[-61] - 1) * 100 if len(closes) >= 61 else None
+            spike = recent_spike_evidence(closes, volumes, stock_code=code)
+            extension = extension_atr_units(closes[:-1], highs[:-1], lows[:-1], price=closes[-1])
+            return {
+                "ret20_pct": round(ret20, 2),
+                "ret60_pct": round(ret60, 2) if ret60 is not None else None,
+                "medium_down_short_spike": is_medium_down_short_spike(ret60, ret20),
+                "max_gain_20_pct": spike.get("max_gain_20_pct"),
+                "limit_up_last_5": spike.get("limit_up_last_5"),
+                "recent_spike": bool(spike.get("max_gain_flag")),
+                "extension_atr": round(extension, 2) if extension is not None else None,
+            }
+        except Exception as exc:  # pragma: no cover - prompt facts are best effort
+            logger.debug("entry timing facts unavailable for %s: %s", code, exc)
+            return None
 
     PRIOR_VERDICT_LIMIT = 5
 

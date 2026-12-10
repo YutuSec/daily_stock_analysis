@@ -1220,6 +1220,11 @@ class Config:
     # 红灯日最多送研究分析的候选数（0=红灯日不送 LLM）与入选分数下限
     market_opportunity_risk_off_max_candidates: int = 2
     market_opportunity_risk_off_min_score: int = 80
+    # 入场过滤（机会池选股 + 模拟买入共用）：60 日收益 < 0 且 20 日涨幅 ≥ 该值（%）视为“中期下跌中的急拉”，不入选/不买。
+    entry_spike_ret20_pct: float = 10.0
+    # 现价高于 MA20 超过 N 倍 ATR14 视为延伸过度，只按试探仓比例开仓（0 表示不限制）。
+    entry_extension_atr: float = 2.0
+    entry_extension_pilot_fraction: float = 0.34
     # 机会池专用交易风格；空串表示沿用 PAPER_TRADING_STYLE。驱动机会池筛选与其触发的个股分析，
     # 机会池来源的模拟计划冻结该风格；不改变主账户基础风格、自选股计划和现有持仓。
     market_opportunity_style: str = ""
@@ -2653,6 +2658,27 @@ class Config:
                 field_name='MARKET_OPPORTUNITY_RISK_OFF_MIN_SCORE',
                 minimum=0,
                 maximum=100,
+            ),
+            entry_spike_ret20_pct=parse_env_float(
+                cls._resolve_env_value('ENTRY_SPIKE_RET20_PCT', default='10', prefer_env_file=True),
+                10.0,
+                field_name='ENTRY_SPIKE_RET20_PCT',
+                minimum=0.0,
+                maximum=100.0,
+            ),
+            entry_extension_atr=parse_env_float(
+                cls._resolve_env_value('ENTRY_EXTENSION_ATR', default='2', prefer_env_file=True),
+                2.0,
+                field_name='ENTRY_EXTENSION_ATR',
+                minimum=0.0,
+                maximum=20.0,
+            ),
+            entry_extension_pilot_fraction=parse_env_float(
+                cls._resolve_env_value('ENTRY_EXTENSION_PILOT_FRACTION', default='0.34', prefer_env_file=True),
+                0.34,
+                field_name='ENTRY_EXTENSION_PILOT_FRACTION',
+                minimum=0.05,
+                maximum=1.0,
             ),
             market_opportunity_style=normalize_market_opportunity_style(
                 cls._resolve_env_value(

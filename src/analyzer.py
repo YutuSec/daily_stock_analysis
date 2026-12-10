@@ -5601,6 +5601,36 @@ class GeminiAnalyzer:
             )
 
     @staticmethod
+    def _format_entry_timing_section(timing: Any) -> str:
+        """入场时机量化事实 + 约束（依据机会池回测与 A 股短期反转/MAX 效应）。"""
+
+        if not isinstance(timing, dict):
+            return ""
+
+        def fmt(value: Any, suffix: str = "") -> str:
+            return "N/A" if value is None else f"{value}{suffix}"
+
+        rules = []
+        if timing.get("medium_down_short_spike"):
+            rules.append("- 当前属于“中期下跌中的短期急拉”（60 日为负、20 日涨幅较大）：历史上这类买入几乎全部亏损，默认不得给买入；如坚持买入，必须给出基本面或事件层面的新证据。")
+        if timing.get("recent_spike") or (timing.get("extension_atr") or 0) >= 2:
+            rules.append("- 近期出现过单日暴涨/涨停，或价格已明显偏离 20 日线：不要按现价追入；若看多，买入区间应设在回踩位置，并在建议里写明只建试探仓。")
+        if not rules:
+            rules.append("- 未触发追涨风险条件；仍需按策略本身的买点给出区间。")
+        return f"""
+## ⏱ 入场时机（量化事实，模拟交易按同一规则执行）
+| 指标 | 数值 |
+|------|------|
+| 近 20 日涨幅 | {fmt(timing.get("ret20_pct"), "%")} |
+| 近 60 日涨幅 | {fmt(timing.get("ret60_pct"), "%")} |
+| 近 20 日最大单日涨幅 | {fmt(timing.get("max_gain_20_pct"), "%")} |
+| 近 5 日是否涨停 | {"是" if timing.get("limit_up_last_5") else "否"} |
+| 偏离 20 日线（ATR 倍数） | {fmt(timing.get("extension_atr"))} |
+
+{chr(10).join(rules)}
+"""
+
+    @staticmethod
     def _format_prior_verdicts_section(prior_verdicts: Any, portfolio_context: Any, *, holding_stop_floor: Any = None) -> str:
         """最近几次同模型研判：让本次结论与历史保持可解释的连续性。"""
 
@@ -6103,6 +6133,7 @@ class GeminiAnalyzer:
 {chr(10).join('- ' + note for note in consistency_notes)}
 """
 
+        prompt += self._format_entry_timing_section(context.get("entry_timing"))
         prompt += self._format_prior_verdicts_section(
             context.get("prior_verdicts"),
             context.get("portfolio_context"),

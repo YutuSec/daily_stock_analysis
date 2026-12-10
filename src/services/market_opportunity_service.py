@@ -41,6 +41,7 @@ from src.services.market_opportunity_followup_service import (
     defer_followup_obligation,
     followup_state_for_session,
 )
+from src.services.paper_strategy_policy import is_medium_down_short_spike, recent_spike_evidence
 from src.services.runtime_settings_service import RuntimeSettingsService
 from src.storage import (
     AnalysisHistory,
@@ -2946,6 +2947,7 @@ class MarketOpportunityService:
                     bars,
                     benchmark_bars=benchmark_bars,
                     style_context=style_context,
+                    stock_code=code,
                 )
                 quote_snapshot = metrics.get("quote_snapshot", {})
                 components.update(metrics.get("components", {}))
@@ -2979,11 +2981,12 @@ class MarketOpportunityService:
                     reasons.append("benchmark_bar_not_as_of_trade_date")
                 score = (
                     min(20.0, float(theme.get("score") or 0) / 5.0)
-                    + metrics["relative_strength_score"]
+                    + metrics["high_proximity_score"]
                     + metrics["trend_score"]
                     + metrics["liquidity_score"]
                     + metrics["price_structure_score"]
                     + metrics["risk_score"]
+                    - metrics.get("spike_penalty", 0.0)
                 )
 
         theme_components = theme.get("score_components") or {}
@@ -2997,6 +3000,12 @@ class MarketOpportunityService:
             analysis_reasons.append("theme_below_analysis_threshold")
         if components.get("setup_type") not in {"pullback", "trend_continuation"}:
             analysis_reasons.append("entry_setup_unconfirmed")
+        if is_medium_down_short_spike(
+            components.get("ret60_pct"),
+            components.get("ret20_pct"),
+            spike_ret20_pct=float(getattr(self.config, "entry_spike_ret20_pct", 10.0) or 10.0),
+        ):
+            analysis_reasons.append("medium_down_short_spike")
         status = "selected" if data_complete and not analysis_reasons else "observing" if data_complete else "rejected"
         legacy_score = score - min(20.0, float(theme.get("score") or 0) / 5.0) + min(20.0, float(theme_components.get("legacy_score", theme.get("score") or 0)) / 5.0)
         legacy_reasons = list(reasons) + list(theme_components.get("legacy_reasons") or [])
@@ -3091,6 +3100,7 @@ class MarketOpportunityService:
         *,
         benchmark_bars: pd.DataFrame,
         style_context: Optional[Mapping[str, Any]] = None,
+        stock_code: str = "",
     ) -> Dict[str, Any]:
         frame = bars.copy()
         for column in ("open", "high", "low", "close", "volume", "amount", "pct_chg"):
@@ -3159,7 +3169,24 @@ class MarketOpportunityService:
             moving_averages=style_mas,
         )
         trend_score = style_payload["trend_score"]
+        # 20 日相对强度只作记录：回测显示它对后续收益是显著负相关（A 股短期反转），不再计分。
         relative_strength_score = max(0.0, min(20.0, 10.0 + normalized_excess * 100.0)) if history_sufficient else float("nan")
+        # 计分改用“离阶段高点的距离”（52 周高点效应在 A 股有实证，机会池回测也是唯一稳定正向的因子）。
+        high_window = min(120, len(frame))
+        high_column = "high" if "high" in frame.columns else "close"
+        period_high = float(pd.to_numeric(frame[high_column], errors="coerce").tail(high_window).max())
+        high_proximity = close / period_high if period_high > 0 else float("nan")
+        high_proximity_score = (
+            max(0.0, min(20.0, 20.0 * (high_proximity - 0.75) / 0.25))
+            if history_sufficient and math.isfinite(high_proximity)
+            else float("nan")
+        )
+        ret60 = close / float(frame["close"].iloc[-61]) - 1 if len(frame) >= 61 else float("nan")
+        spike = recent_spike_evidence(
+            frame["close"].tolist(),
+            frame["volume"].tolist() if "volume" in frame.columns else None,
+            stock_code=stock_code,
+        )
         liquidity_score = max(0.0, min(15.0, avg_amount_20 / 100000000.0 * 7.5))
         structure_window = return_window
         structure_ma = style_mas.get(structure_window)
@@ -3219,6 +3246,8 @@ class MarketOpportunityService:
             "one_price_limit": one_price_limit,
             "one_price_bar": one_price_bar,
             "relative_strength_score": relative_strength_score,
+            "high_proximity_score": high_proximity_score,
+            "spike_penalty": float(spike["score_penalty"]),
             "trend_score": trend_score,
             "liquidity_score": liquidity_score,
             "price_structure_score": price_structure_score,
@@ -3229,6 +3258,12 @@ class MarketOpportunityService:
                 "theme_confirmation": "from_primary_theme_score",
                 "ret5_pct": round(ret5 * 100, 4),
                 "ret20_pct": round(ret20 * 100, 4),
+                "ret60_pct": round(ret60 * 100, 4) if math.isfinite(ret60) else None,
+                "high_window_sessions": high_window,
+                "high_proximity_pct": round(high_proximity * 100, 4) if math.isfinite(high_proximity) else None,
+                "high_proximity": high_proximity_score,
+                "ranking_policy": "high-proximity-v1",
+                "spike_evidence": spike,
                 "benchmark_ret20_pct": round(benchmark_ret20 * 100, 4),
                 "excess_ret20_pct": round(excess_ret20 * 100, 4),
                 "ma5": ma5,
@@ -3362,6 +3397,7 @@ class MarketOpportunityService:
             "last_amount",
             "last_volume",
             "relative_strength_score",
+            "high_proximity_score",
             "trend_score",
             "liquidity_score",
             "price_structure_score",

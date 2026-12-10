@@ -741,7 +741,27 @@ export type PaperMonitorStatus = {
   latestObservationBucket?: string | null;
 };
 
+export type PaperWinRateBucket = {
+  closed?: number;
+  evaluated?: number;
+  wins?: number;
+  losses?: number;
+  neutral?: number;
+  winRatePct?: number | null;
+  realizedPnl?: number | null;
+  windowDays?: number;
+};
+
+export type PaperWinRateBreakdown = {
+  modelTrades?: PaperWinRateBucket;
+  syncedHoldings?: PaperWinRateBucket;
+  reportBuy?: PaperWinRateBucket;
+  reportWatch?: PaperWinRateBucket;
+  error?: string;
+};
+
 export type PaperPerformance = {
+  winRateBreakdown?: PaperWinRateBreakdown | null;
   model?: string | null;
   openPositions?: number;
   closedPositions?: number;
@@ -764,6 +784,7 @@ export type PaperPerformance = {
   avgReturnPct?: number | null;
   models?: Array<{
     model: string;
+    winRateBreakdown?: PaperWinRateBreakdown | null;
     openPositions?: number;
     closedPositions?: number;
     winRatePct?: number | null;

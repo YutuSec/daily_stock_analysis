@@ -10,6 +10,7 @@ import { PaperAccountOverview } from '../components/paperTrading/PaperAccountOve
 import { latestPlanSession, marketGateFacts } from '../components/paperTrading/paperFacts';
 import { PaperLotsTable } from '../components/paperTrading/PaperLotsTable';
 import { PaperNoTradeFacts } from '../components/paperTrading/PaperNoTradeFacts';
+import { PaperWinRateBreakdown } from '../components/paperTrading/PaperWinRateBreakdown';
 import { PaperPlansTable } from '../components/paperTrading/PaperPlansTable';
 import { label } from '../components/paperTrading/labels';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
@@ -1042,6 +1043,7 @@ const PaperTradingPage: React.FC = () => {
         riskSnapshotByCurrency={riskSnapshotByCurrency}
         experimentScope={isExperimentScope}
       />
+      <PaperWinRateBreakdown locale={zh ? 'zh' : 'en'} breakdown={summary.winRateBreakdown} />
       <PaperNoTradeFacts
         locale={zh ? 'zh' : 'en'}
         session={latestSession}

@@ -328,3 +328,88 @@ def validate_risk_revision_geometry(
         if proposed_target_price is not None and proposed_target_price <= current_price:
             return RiskRevisionValidation(False, "target_below_or_at_current_price_rejected", evidence)
     return RiskRevisionValidation(True, "accepted", evidence)
+
+
+# ---------------------------------------------------------------------------
+# Entry-timing evidence shared by opportunity selection and paper entries.
+# Validated on the opportunity-pool history (fwd 10/20d excess vs CSI300) and
+# consistent with A-share literature (short-term reversal, MAX effect):
+#   * 60d down + 20d surge: strongly negative in every month;
+#   * recent big single-day gain / limit-up: strongest negative factor;
+#   * extension above MA20 (ATR units): negative.
+# ---------------------------------------------------------------------------
+
+ENTRY_TIMING_POLICY_VERSION = "entry-timing-v1"
+MAX_GAIN_PENALTY_POINTS = 10.0
+VOLUME_SURGE_PENALTY_POINTS = 5.0
+VOLUME_SURGE_RATIO = 1.9
+
+
+def is_medium_down_short_spike(ret60_pct: Any, ret20_pct: Any, *, spike_ret20_pct: float = 10.0) -> bool:
+    """Medium-term downtrend with a short-term surge: the worst-performing entry bucket."""
+
+    try:
+        r60, r20 = float(ret60_pct), float(ret20_pct)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(r60) and math.isfinite(r20)):
+        return False
+    return r60 < 0 and r20 >= float(spike_ret20_pct)
+
+
+def daily_limit_pct(stock_code: Any) -> float:
+    """Approximate A-share daily limit (minus a small tolerance) by board."""
+
+    code = "".join(ch for ch in str(stock_code or "") if ch.isdigit())[-6:]
+    if code.startswith(("300", "301", "688", "689")):
+        return 19.5
+    if code.startswith(("8", "4", "92")):
+        return 29.5
+    return 9.5
+
+
+def recent_spike_evidence(closes: Sequence[float], volumes: Optional[Sequence[float]], *, stock_code: Any) -> Dict[str, Any]:
+    """MAX / limit-up / volume-surge evidence from oldest->newest daily bars."""
+
+    values = [float(v) for v in closes if v is not None and math.isfinite(float(v)) and float(v) > 0]
+    returns = [(values[i] / values[i - 1] - 1.0) * 100.0 for i in range(1, len(values))]
+    limit_pct = daily_limit_pct(stock_code)
+    last20 = returns[-20:]
+    max_gain_20 = max(last20) if last20 else None
+    limit_up_5 = any(r >= limit_pct for r in returns[-5:])
+    ret20 = (values[-1] / values[-21] - 1.0) * 100.0 if len(values) >= 21 else None
+    volume_ratio = None
+    vols = [float(v) for v in (volumes or []) if v is not None and math.isfinite(float(v))]
+    if len(vols) >= 65:
+        prior = sum(vols[-65:-5]) / 60.0
+        if prior > 0:
+            volume_ratio = (sum(vols[-5:]) / 5.0) / prior
+    max_gain_flag = bool(max_gain_20 is not None and max_gain_20 >= limit_pct) or limit_up_5
+    volume_surge_flag = bool(volume_ratio is not None and volume_ratio >= VOLUME_SURGE_RATIO and ret20 is not None and ret20 >= 10.0)
+    return {
+        "policy_version": ENTRY_TIMING_POLICY_VERSION,
+        "daily_limit_pct": limit_pct,
+        "max_gain_20_pct": round(max_gain_20, 4) if max_gain_20 is not None else None,
+        "limit_up_last_5": limit_up_5,
+        "volume_ratio_5_60": round(volume_ratio, 4) if volume_ratio is not None else None,
+        "max_gain_flag": max_gain_flag,
+        "volume_surge_flag": volume_surge_flag,
+        "score_penalty": (MAX_GAIN_PENALTY_POINTS if max_gain_flag else 0.0)
+        + (VOLUME_SURGE_PENALTY_POINTS if volume_surge_flag else 0.0),
+    }
+
+
+def extension_atr_units(closes: Sequence[float], highs: Sequence[float], lows: Sequence[float], *, price: float) -> Optional[float]:
+    """(price - MA20) / ATR14 using completed bars plus the observed price."""
+
+    if len(closes) < 20 or len(highs) < 15 or len(lows) < 15:
+        return None
+    ma20 = sum(float(c) for c in closes[-20:]) / 20.0
+    trs = []
+    for i in range(len(closes) - 14, len(closes)):
+        prev = float(closes[i - 1])
+        trs.append(max(float(highs[i]) - float(lows[i]), abs(float(highs[i]) - prev), abs(float(lows[i]) - prev)))
+    atr = sum(trs) / len(trs) if trs else 0.0
+    if atr <= 0:
+        return None
+    return (float(price) - ma20) / atr

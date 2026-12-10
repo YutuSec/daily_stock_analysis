@@ -3239,6 +3239,7 @@ def test_run_monitor_uses_real_persisted_daily_rows_and_performance(isolated_db)
     result = service.run_monitor(date(2026, 8, 4))
     stats = service.performance("model-a")
     assert result["positions_opened"] == 1
+    assert stats.pop("win_rate_breakdown")["model_trades"]["closed"] == 0
     assert stats == {
         "model": "model-a",
         "total_plans": 1,
@@ -3544,6 +3545,48 @@ def test_performance_aggregates_more_than_500_rows_without_pagination(isolated_d
     assert result["win_rate_pct"] == 100.0
     assert result["realized_return_pct"] == 10.0
     assert result["avg_return_pct"] == 10.0
+
+
+def test_performance_splits_win_rate_by_origin_and_report_advice(isolated_db):
+    from src.storage import BacktestResult
+
+    report_id, _ = _source(isolated_db, created_on=date(2026, 8, 1))
+    with isolated_db.session_scope() as session:
+        plan = PaperExecutionPlan(
+            plan_key="split:1", plan_version="paper-eod-v1", source_report_id=report_id,
+            source_model="split-model", market="cn", stock_code="600519",
+            report_date=date(2026, 8, 1), report_created_at=datetime(2026, 8, 1), action="buy",
+            executable=True, status="closed", rules_json="[]", descriptive_conditions_json="[]",
+            max_holding_sessions=5,
+        )
+        session.add(plan)
+        session.flush()
+        for index, (origin, pnl) in enumerate((("paper_generated", 100.0), ("paper_generated", -50.0), ("portfolio_import", 30.0)), start=1):
+            session.add(PaperPosition(
+                plan_id=plan.id, execution_index=index, source_report_id=report_id, source_model="split-model", market="cn",
+                stock_code="600519", status="closed", opened_on=date(2026, 8, 2), opened_price=100.0,
+                normalized_notional=1000.0, quantity=10.0, max_holding_sessions=5,
+                closed_on=date(2026, 8, 3), closed_price=110.0, close_reason="target_price",
+                realized_pnl=pnl, sync_origin=origin,
+            ))
+        for index, (advice, outcome) in enumerate((("买入", "win"), ("买入", "loss"), ("买入", "loss"), ("观望", "win"), ("观望", "neutral"))):
+            history = AnalysisHistory(
+                query_id=f"split-{index}", code="600519", name="测试", report_type="full",
+                model_used="split-model", raw_result="{}", created_at=datetime(2026, 8, 1),
+            )
+            session.add(history)
+            session.flush()
+            session.add(BacktestResult(
+                analysis_history_id=history.id, code="600519", analysis_date=date(2026, 8, 1),
+                eval_window_days=10, engine_version="v2", eval_status="completed",
+                operation_advice=advice, outcome=outcome,
+            ))
+    breakdown = _single_confirmation_service().performance("split-model")["win_rate_breakdown"]
+    assert breakdown["model_trades"]["closed"] == 2 and breakdown["model_trades"]["win_rate_pct"] == 50.0
+    assert breakdown["synced_holdings"]["closed"] == 1 and breakdown["synced_holdings"]["wins"] == 1
+    assert breakdown["report_buy"]["evaluated"] == 3
+    assert breakdown["report_buy"]["win_rate_pct"] == pytest.approx(33.33, abs=0.01)
+    assert breakdown["report_watch"]["wins"] == 1 and breakdown["report_watch"]["neutral"] == 1
 
 
 def test_run_monitor_processes_all_501_open_positions(isolated_db):

@@ -6,6 +6,7 @@ import { PaperAccountOverview, type CurrencyTotals } from '../PaperAccountOvervi
 import { PaperLotsTable } from '../PaperLotsTable';
 import { PaperNoTradeFacts } from '../PaperNoTradeFacts';
 import { PaperPlansTable } from '../PaperPlansTable';
+import { PaperWinRateBreakdown } from '../PaperWinRateBreakdown';
 import { latestPlanSession, marketGateFacts, planReasonText } from '../paperFacts';
 
 describe('marketGateFacts', () => {
@@ -331,5 +332,31 @@ describe('PaperAccountOverview', () => {
     expect(screen.getByText('权益（成本口径（存在缺价持仓））')).toBeInTheDocument();
     expect(screen.getByText('CNY 101,000.00')).toBeInTheDocument();
     expect(screen.getByText('浮动 —')).toHaveClass('text-secondary-text');
+  });
+});
+
+describe('PaperWinRateBreakdown', () => {
+  it('shows model trades, synced holdings, report buy hit rate and watch accuracy separately', () => {
+    render(
+      <PaperWinRateBreakdown
+        locale="zh"
+        breakdown={{
+          modelTrades: { closed: 6, wins: 3, losses: 3, winRatePct: 50, realizedPnl: 1006.94 },
+          syncedHoldings: { closed: 4, wins: 2, losses: 2, winRatePct: 50, realizedPnl: 254.45 },
+          reportBuy: { evaluated: 102, wins: 18, losses: 60, winRatePct: 23.08 },
+          reportWatch: { evaluated: 646, wins: 353, losses: 134, winRatePct: 72.48 },
+        }}
+      />,
+    );
+    expect(screen.getByText('模型成交胜率')).toBeInTheDocument();
+    expect(screen.getByText('报告买入命中率')).toBeInTheDocument();
+    expect(screen.getByText('23.08%')).toHaveClass('text-danger');
+    expect(screen.getByText('72.48%')).toHaveClass('text-success');
+    expect(screen.getByText(/样本 102，赢 18 \/ 亏 60/)).toBeInTheDocument();
+  });
+
+  it('renders nothing when the breakdown is missing or failed', () => {
+    const { container } = render(<PaperWinRateBreakdown locale="zh" breakdown={{ error: 'X' }} />);
+    expect(container).toBeEmptyDOMElement();
   });
 });

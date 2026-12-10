@@ -222,3 +222,14 @@ Forward windows use exact exchange sessions; missing sessions are not replaced b
 A nonempty, current, finite short price history remains ineligible for selection but is recorded as a normal history-length exclusion, so newly listed stocks do not alone invalidate an otherwise healthy observation day. Missing, stale or non-finite history remains a data failure.
 
 Candidate pages order newer runs first, then ranked selected/observing rows before unranked rejections. The observation count comes from `provenance.observation_candidate_count`, and the analysis count from top-level `selected_candidate_count`; top-level `candidate_count` includes rejection audit rows and is not the observation-pool size.
+
+## Ranking and entry timing (high-proximity-v1 / entry-timing-v1)
+
+Based on a backtest of historical pool candidates (forward 10/20-day excess return vs CSI 300) and A-share evidence (short-term reversal, MAX effect, 52-week-high effect):
+
+- **Ranking**: the 20-day relative-strength component no longer scores (it was significantly negatively related to forward returns; still recorded as `relative_strength`). It is replaced by proximity to the 120-session high (`high_proximity`).
+- **Penalties**: a limit-up-sized single-day gain in the last 20 sessions (≈9.5% main board, ≈19.5% ChiNext/STAR) or a limit-up in the last 5 sessions costs 10 points; a volume surge (5-day / prior 60-day volume ≥ 1.9 with 20-day return ≥ 10%) costs 5 more (`spike_evidence`).
+- **Exclusion**: 60-day return < 0 with 20-day return ≥ `ENTRY_SPIKE_RET20_PCT` (default 10%) is not selected (`medium_down_short_spike`).
+- **Strategy routing**: pool stocks are routed by setup: pullback setups use shrink_pullback, others follow the stock-trend rules; the hot theme is background context, no longer the default lens.
+- **Paper entries** re-check the same rules at fill time: medium-term-down spikes are not bought; entries more than `ENTRY_EXTENSION_ATR` ATRs above MA20 or after a recent spike open only a pilot of `ENTRY_EXTENSION_PILOT_FRACTION` (default ≈1/3).
+- **Confirmation**: short-swing plans need 1 confirming session; position/trend styles keep 2.

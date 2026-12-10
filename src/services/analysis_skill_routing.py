@@ -16,7 +16,11 @@ Rules (one primary skill per report):
 
 1. Open paper position: keep the skill frozen at entry (legacy positions
    without one use the default skill).
-2. Market-opportunity candidate: ``sector_hot`` regime.
+2. Market-opportunity candidate: routed by the pool's own setup tag, not by
+   source. A ``pullback`` setup uses ``shrink_pullback`` when its premise holds;
+   everything else falls through to the stock-trend rules below. The theme
+   stays in ``selection_context`` as background, and ``hot_theme`` is no longer
+   the default lens: its buys backtested worst (18.8% hit rate).
 3. Otherwise by trend status:
    STRONG_BULL / BULL -> ``trending_up``;
    WEAK_BULL (MA5 > MA10, MA10 < MA20, an emerging up-trend) -> ``trending_up``
@@ -160,10 +164,21 @@ def route_analysis_skill(
             return routed
         return decision(DEFAULT_SKILL_ID, "position_frozen", "legacy_position_default", "no_frozen_entry_skill")
 
-    if isinstance(selection_context, Mapping) and str(selection_context.get("source") or "").strip().lower() == "market_opportunity":
-        regime, source = "sector_hot", "market_opportunity"
-    elif trend_status in _TREND_REGIME:
-        regime, source = _TREND_REGIME[trend_status], "stock_trend"
+    from_opportunity = (
+        isinstance(selection_context, Mapping)
+        and str(selection_context.get("source") or "").strip().lower() == "market_opportunity"
+    )
+    if from_opportunity:
+        components = selection_context.get("score_components")
+        setup_type = str((components or {}).get("setup_type") or "") if isinstance(components, Mapping) else ""
+        evidence["opportunity_setup_type"] = setup_type or None
+        if setup_type == "pullback" and usable("shrink_pullback") and not _precondition_failure(
+            "shrink_pullback", trend_status=trend_status, volume_status=volume_status, is_etf=is_etf,
+        ):
+            return decision("shrink_pullback", "opportunity_pullback", "market_opportunity_setup", "opportunity_setup:pullback")
+    if trend_status in _TREND_REGIME:
+        regime = _TREND_REGIME[trend_status]
+        source = "market_opportunity_trend" if from_opportunity else "stock_trend"
     else:
         return decision(DEFAULT_SKILL_ID, "unknown", "default", "trend_unavailable")
 
@@ -177,7 +192,10 @@ def route_analysis_skill(
         if not usable(skill_id):
             skipped[skill_id] = "not_routable"
             continue
-        failure = None if regime == "sector_hot" else _precondition_failure(
+        if from_opportunity and skill_id == "hot_theme":
+            skipped[skill_id] = "theme_is_context_not_primary_for_opportunity"
+            continue
+        failure = _precondition_failure(
             skill_id, trend_status=trend_status, volume_status=volume_status, is_etf=is_etf,
         )
         if failure:

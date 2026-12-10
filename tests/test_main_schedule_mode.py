@@ -76,6 +76,10 @@ class MainScheduleModeTestCase(unittest.TestCase):
         self.evening_finish = finish_patch.start()
         self.addCleanup(claim_patch.stop)
         self.addCleanup(finish_patch.stop)
+        # Scheduled runs probe quote hosts first; keep unit tests offline.
+        self._network_patch = patch("main._market_data_network_ok", return_value=True)
+        self.network_ok = self._network_patch.start()
+        self.addCleanup(patch.stopall)
         root_logger = logging.getLogger()
         self._original_root_handlers = list(root_logger.handlers)
         self._original_root_level = root_logger.level
@@ -207,6 +211,24 @@ class MainScheduleModeTestCase(unittest.TestCase):
 
         tier.assert_called_once_with(config, args, ["002714.SZ", "512480.SH", "600519"])
         self.assertEqual([call.args[2] for call in run_full.call_args_list], [["002714.SZ"], ["002714.SZ"]])
+
+    def test_scheduled_run_skips_and_alerts_when_market_data_network_is_down(self) -> None:
+        args = self._make_args(schedule=True)
+        config = self._make_config(schedule_multi_model_enabled=False)
+        self.network_ok.return_value = False
+        with patch("main._alert_market_data_network_down") as alert, \
+             patch("main.run_full_analysis", return_value=True) as run_full:
+            self.assertFalse(main.run_scheduled_analysis(config, args, ["002714.SZ"]))
+        alert.assert_called_once()
+        run_full.assert_not_called()
+
+    def test_market_data_network_probe_retries_then_reports_down(self) -> None:
+        self._network_patch.stop()
+        with patch("socket.create_connection", side_effect=OSError("Network is unreachable")) as conn, \
+             patch("main.time.sleep") as sleep:
+            self.assertFalse(main._market_data_network_ok(attempts=2, wait_seconds=1))
+        self.assertEqual(conn.call_count, 2 * len(main._MARKET_DATA_PROBE_HOSTS))
+        sleep.assert_called_once_with(1)
 
     def test_apply_watchlist_tiering_respects_switch_force_run_and_errors(self) -> None:
         codes = ["002714.SZ", "600519"]

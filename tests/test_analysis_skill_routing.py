@@ -73,10 +73,28 @@ class RouteAnalysisSkillTestCase(unittest.TestCase):
         self.assertEqual(routed["skill_id"], DEFAULT_SKILL_ID)
         self.assertEqual(routed["source"], "default")
 
-    def test_opportunity_candidate_uses_hot_theme(self):
+    def test_opportunity_candidate_routes_by_trend_not_hot_theme(self):
+        # hot_theme buys backtested worst; the theme stays as background context only.
         routed = self._route(TrendStatus.BEAR, selection_context={"source": "market_opportunity"})
-        self.assertEqual(routed["skill_id"], "hot_theme")
-        self.assertEqual(routed["regime"], "sector_hot")
+        self.assertEqual(routed["skill_id"], "bottom_volume")
+        self.assertEqual(routed["source"], "market_opportunity_trend")
+        self.assertNotEqual(routed["skill_id"], "hot_theme")
+
+    def test_opportunity_pullback_setup_uses_shrink_pullback(self):
+        routed = self._route(
+            TrendStatus.BULL,
+            selection_context={"source": "market_opportunity", "score_components": {"setup_type": "pullback"}},
+        )
+        self.assertEqual(routed["skill_id"], "shrink_pullback")
+        self.assertEqual(routed["source"], "market_opportunity_setup")
+
+    def test_opportunity_pullback_without_bull_alignment_falls_back_to_trend_rules(self):
+        routed = self._route(
+            TrendStatus.CONSOLIDATION,
+            selection_context={"source": "market_opportunity", "score_components": {"setup_type": "pullback"}},
+        )
+        self.assertNotEqual(routed["skill_id"], "shrink_pullback")
+        self.assertEqual(routed["source"], "market_opportunity_trend")
 
     def test_holding_keeps_frozen_entry_skill_over_trend_and_selection(self):
         routed = self._route(
