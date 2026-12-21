@@ -105,6 +105,29 @@ class AddOnConditionScopeTestCase(unittest.TestCase):
             "condition_price_above_entry_band",
         )
 
+    def test_invalidation_clause_is_not_an_entry_rule(self):
+        # 603345 on 2026-12-10: "放量跌破" became a volume>=1.5 entry requirement
+        # on a plan waiting for a low-volume pullback.
+        svc = _svc()
+        self.assertEqual(
+            svc._condition_outside_entry_scope("若放量跌破91.00元，放弃低吸并转为风控观察", band_ceiling=94.9),
+            "exit_condition_not_entry_rule",
+        )
+        self.assertEqual(svc._condition_outside_entry_scope("close below 91 invalidates the setup", band_ceiling=94.9),
+                         "exit_condition_not_entry_rule")
+        # "不跌破" describes support holding: still an entry condition.
+        self.assertIsNone(svc._condition_outside_entry_scope("回踩不跌破94且缩量", band_ceiling=94.9))
+
+    def test_build_rules_keeps_invalidation_volume_out_of_entry(self):
+        signal = SimpleNamespace(
+            entry_low=94.2, entry_high=94.9, stop_loss=91.0, target_price=103.0,
+            watch_conditions=json.dumps(["若放量跌破91.00元，放弃低吸并转为风控观察"], ensure_ascii=False),
+        )
+        rules, descriptive, invalid = _svc()._build_rules(report=None, signal=signal, raw_report={})
+        self.assertEqual(invalid, [])
+        self.assertFalse([r for r in rules if r["type"] == "volume_ratio_gte_prior_avg"])
+        self.assertIn("exit_condition_not_entry_rule", [d["reason"] for d in descriptive])
+
     def test_conditions_about_the_band_itself_are_kept(self):
         svc = _svc()
         self.assertIsNone(svc._condition_outside_entry_scope("量比大于1.2", band_ceiling=6.9))

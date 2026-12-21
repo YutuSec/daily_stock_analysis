@@ -19,6 +19,7 @@ const TITLES: Record<string, { title: UiTextKey; description: UiTextKey }> = {
   '/screening': { title: 'layout.route.screening.title', description: 'layout.route.screening.description' },
   '/backtest': { title: 'layout.route.backtest.title', description: 'layout.route.backtest.description' },
   '/paper-trading': { title: 'layout.route.paperTrading.title', description: 'layout.route.paperTrading.description' },
+  '/strategy-review': { title: 'layout.route.strategyReview.title', description: 'layout.route.strategyReview.description' },
   '/market-opportunities': { title: 'layout.route.marketOpportunities.title', description: 'layout.route.marketOpportunities.description' },
   '/alerts': { title: 'layout.route.alerts.title', description: 'layout.route.alerts.description' },
   '/usage': { title: 'layout.route.usage.title', description: 'layout.route.usage.description' },

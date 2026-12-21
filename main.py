@@ -2116,6 +2116,24 @@ def main() -> int:
                 "name": "paper_trading_intraday_monitor",
                 "lease_task_name": "paper_trading_intraday_monitor",
             })
+            def strategy_review_task():
+                from src.services.strategy_review_service import run_weekly_strategy_review
+
+                return run_weekly_strategy_review(_reload_runtime_config())
+
+            # 周六 10:00–11:00 生成一次策略效果评估（任务内部判断周六，同日只跑一次）。
+            background_tasks.append({
+                "task": strategy_review_task,
+                "interval_seconds": 600,
+                "run_immediately": False,
+                "name": "strategy_review_weekly",
+                "lease_task_name": "strategy_review_weekly",
+                "active_time_start": "10:00:00",
+                "active_time_end": "11:00:00",
+                "active_timezone": "Asia/Shanghai",
+                "run_once_per_window": True,
+                "lease_seconds": 3600,
+            })
             background_tasks.extend(
                 build_market_opportunity_evening_background_tasks(
                     config,

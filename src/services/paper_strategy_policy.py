@@ -413,3 +413,192 @@ def extension_atr_units(closes: Sequence[float], highs: Sequence[float], lows: S
     if atr <= 0:
         return None
     return (float(price) - ma20) / atr
+
+
+# ---------------------------------------------------------------------------
+# Entry anchors: the LLM chooses the entry band (a judgment call); this code
+# deterministically maps that band onto the market structure it sits on, so
+# the band can follow the structure on later sessions instead of being a
+# number frozen on the report date.  No LLM involvement.
+# ---------------------------------------------------------------------------
+
+ENTRY_ANCHOR_POLICY_VERSION = "entry-anchor-v1"
+ENTRY_ANCHOR_MAX_DISTANCE_PCT = 1.5
+ENTRY_ANCHOR_RECOMPUTE_CLAMP_PCT = 3.0
+ENTRY_MODE_PULLBACK = "pullback"
+ENTRY_MODE_BREAKOUT = "breakout"
+ENTRY_MODE_AT_MARKET = "at_market"
+
+# Fallback validity in trading sessions (failure conditions end a plan earlier).
+ENTRY_VALIDITY_SESSIONS: Dict[str, Dict[str, int]] = {
+    ENTRY_MODE_PULLBACK: {"short_swing": 3, "position": 5, "trend": 10},
+    ENTRY_MODE_BREAKOUT: {"short_swing": 2, "position": 3, "trend": 5},
+    ENTRY_MODE_AT_MARKET: {"short_swing": 2, "position": 3, "trend": 5},
+}
+UNANCHORED_VALIDITY_SESSIONS = 1
+
+_SUPPORT_LEVELS = ("ma5", "ma10", "ma20", "ma60", "low_20", "low_60")
+_PIVOT_LEVELS = ("high_20", "high_60")
+
+
+def _bar_values(bars: Sequence[Mapping[str, Any]], key: str) -> list:
+    values = []
+    for bar in bars:
+        values.append(safe_float(bar.get(key)) if isinstance(bar, Mapping) else None)
+    return values
+
+
+def structure_levels(bars: Sequence[Mapping[str, Any]]) -> Dict[str, Optional[float]]:
+    """Moving averages, recent lows and recent highs from oldest->newest completed bars."""
+
+    closes = [c for c in _bar_values(bars, "close") if c is not None]
+    highs = [h for h in _bar_values(bars, "high") if h is not None] or closes
+    lows = [low for low in _bar_values(bars, "low") if low is not None] or closes
+
+    def ma(window: int) -> Optional[float]:
+        return sum(closes[-window:]) / window if len(closes) >= window else None
+
+    return {
+        "ma5": ma(5),
+        "ma10": ma(10),
+        "ma20": ma(20),
+        "ma60": ma(60),
+        "low_20": min(lows[-20:]) if len(lows) >= 20 else None,
+        "low_60": min(lows[-60:]) if len(lows) >= 60 else None,
+        "high_20": max(highs[-20:]) if len(highs) >= 20 else None,
+        "high_60": max(highs[-60:]) if len(highs) >= 60 else None,
+    }
+
+
+def classify_entry_mode(
+    entry_low: Optional[float],
+    entry_high: Optional[float],
+    reference_price: Optional[float],
+    levels: Mapping[str, Optional[float]],
+) -> Optional[str]:
+    """Pullback when the band is below the price, breakout when it is above the recent high."""
+
+    low, high, ref = safe_float(entry_low), safe_float(entry_high), safe_float(reference_price)
+    if low is None or high is None or ref is None:
+        return None
+    if high < ref * 0.995:
+        return ENTRY_MODE_PULLBACK
+    pivot = safe_float(levels.get("high_20"))
+    if pivot is not None and low >= pivot:
+        return ENTRY_MODE_BREAKOUT
+    return ENTRY_MODE_AT_MARKET
+
+
+def derive_entry_anchor(
+    bars: Sequence[Mapping[str, Any]],
+    *,
+    entry_low: Optional[float],
+    entry_high: Optional[float],
+    reference_price: Optional[float],
+    max_distance_pct: float = ENTRY_ANCHOR_MAX_DISTANCE_PCT,
+) -> Dict[str, Any]:
+    """Map the report's entry band onto the nearest structural level.
+
+    Pullback bands are matched to supports (MAs, recent lows), breakout bands to
+    pivots (recent highs).  When no level is within ``max_distance_pct`` of the
+    band midpoint the band stays a fixed price (``anchor`` is None).
+    """
+
+    low, high = safe_float(entry_low), safe_float(entry_high)
+    if low is not None and high is not None and low > high:
+        low, high = high, low
+    levels = structure_levels(bars)
+    mode = classify_entry_mode(low, high, reference_price, levels)
+    result: Dict[str, Any] = {
+        "policy_version": ENTRY_ANCHOR_POLICY_VERSION,
+        "entry_mode": mode,
+        "anchor": None,
+        "anchor_value": None,
+        "offset_pct": None,
+        "half_width_pct": None,
+        "distance_pct": None,
+        "max_distance_pct": max_distance_pct,
+        "reference_price": safe_float(reference_price),
+        "report_band": [low, high] if low is not None and high is not None else None,
+        "levels": {key: (round(value, 4) if value is not None else None) for key, value in levels.items()},
+        "bars_observed": len(bars),
+    }
+    if mode is None or low is None or high is None:
+        return result
+    mid = (low + high) / 2.0
+    if mode == ENTRY_MODE_BREAKOUT:
+        names = _PIVOT_LEVELS
+    elif mode == ENTRY_MODE_AT_MARKET:
+        names = _SUPPORT_LEVELS + _PIVOT_LEVELS
+    else:
+        names = _SUPPORT_LEVELS
+    best: Optional[tuple] = None
+    for name in names:
+        level = safe_float(levels.get(name))
+        if level is None:
+            continue
+        distance = abs(mid / level - 1.0) * 100.0
+        if best is None or distance < best[0]:
+            best = (distance, name, level)
+    if best is None:
+        return result
+    distance, name, level = best
+    result["distance_pct"] = round(distance, 4)
+    if distance > max_distance_pct:
+        return result
+    result.update({
+        "anchor": name,
+        "anchor_value": round(level, 4),
+        "offset_pct": round((mid / level - 1.0) * 100.0, 4),
+        "half_width_pct": round((high - low) / 2.0 / mid * 100.0, 4),
+    })
+    return result
+
+
+def recompute_anchored_band(
+    anchor: Mapping[str, Any],
+    bars: Sequence[Mapping[str, Any]],
+    *,
+    clamp_pct: float = ENTRY_ANCHOR_RECOMPUTE_CLAMP_PCT,
+) -> Optional[Dict[str, Any]]:
+    """Today's band from the anchor's current value, clamped around the report band."""
+
+    name = anchor.get("anchor") if isinstance(anchor, Mapping) else None
+    band = anchor.get("report_band") if isinstance(anchor, Mapping) else None
+    if not name or not band or len(band) != 2:
+        return None
+    level = safe_float(structure_levels(bars).get(str(name)))
+    report_low, report_high = safe_float(band[0]), safe_float(band[1])
+    offset = anchor.get("offset_pct")
+    half = anchor.get("half_width_pct")
+    if level is None or report_low is None or report_high is None or offset is None or half is None:
+        return None
+    mid = level * (1.0 + float(offset) / 100.0)
+    low = mid * (1.0 - float(half) / 100.0)
+    high = mid * (1.0 + float(half) / 100.0)
+    floor = report_low * (1.0 - clamp_pct / 100.0)
+    ceiling = report_high * (1.0 + clamp_pct / 100.0)
+    clamped = low < floor or high > ceiling
+    # Slide (not shrink) the band to the clamp boundary when the anchor drifted
+    # far away, so the band keeps the report's width.
+    width = high - low
+    if high > ceiling:
+        high, low = ceiling, max(floor, ceiling - width)
+    if low < floor:
+        low, high = floor, min(ceiling, floor + width)
+    return {
+        "low": round(low, 4),
+        "high": round(high, 4),
+        "anchor": name,
+        "anchor_value": round(level, 4),
+        "clamped": clamped,
+    }
+
+
+def entry_validity_sessions(entry_mode: Optional[str], trading_style: Optional[str], *, anchored: bool) -> int:
+    """Fallback lifetime of an unfilled entry plan, in trading sessions."""
+
+    if not anchored or entry_mode not in ENTRY_VALIDITY_SESSIONS:
+        return UNANCHORED_VALIDITY_SESSIONS
+    by_style = ENTRY_VALIDITY_SESSIONS[entry_mode]
+    return int(by_style.get(str(trading_style or ""), by_style["position"]))

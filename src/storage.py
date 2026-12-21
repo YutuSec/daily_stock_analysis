@@ -738,6 +738,17 @@ class BacktestResult(Base):
     )
 
 
+class StrategyReviewSnapshot(Base):
+    """Weekly strategy-effect review: one immutable JSON payload per review date."""
+
+    __tablename__ = 'strategy_review_snapshots'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    review_date = Column(Date, nullable=False, unique=True, index=True)
+    payload_json = Column(Text, nullable=False, default='{}')
+    created_at = Column(DateTime, default=datetime.now, nullable=False, index=True)
+
+
 class BacktestSummary(Base):
     """回测汇总指标（按股票或全局）。"""
 

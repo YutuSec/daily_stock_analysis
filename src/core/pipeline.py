@@ -77,7 +77,7 @@ from src.services.analysis_context_builder import (
     PipelineAnalysisArtifacts,
 )
 from src.services.market_structure_service import MarketStructureService
-from src.services.paper_trading_service import resolve_paper_trading_style_context
+from src.services.paper_trading_service import active_thesis_trading_style, resolve_paper_trading_style_context
 from src.services.run_diagnostics import (
     activate_run_diagnostic_context,
     current_diagnostic_snapshot,
@@ -2069,12 +2069,24 @@ class StockAnalysisPipeline:
         market: Optional[str] = None,
     ) -> Dict[str, Any]:
         resolved_market = market or get_market_for_stock(normalize_stock_code(code))
-        return resolve_paper_trading_style_context(
+        override = getattr(self, "trading_style_override", None)
+        inherited = None
+        if not override:
+            # Another entry point (watchlist / holdings / run-now) re-analysing a
+            # stock that already has a live thesis keeps that thesis' style, so
+            # the confirmation count is not restarted under a different style.
+            inherited = active_thesis_trading_style(
+                getattr(self, "db", None), market=resolved_market, stock_code=normalize_stock_code(code),
+            )
+        context = resolve_paper_trading_style_context(
             self.config,
             market=resolved_market,
             stock_code=normalize_stock_code(code),
-            base_style_override=getattr(self, "trading_style_override", None),
+            base_style_override=override or inherited,
         )
+        if inherited and context.get("source") == "base_style_override":
+            context["source"] = "active_strategy_thesis"
+        return context
 
     @staticmethod
     def _style_history_calendar_days(window_sessions: int) -> int:

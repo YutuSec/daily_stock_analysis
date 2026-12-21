@@ -50,13 +50,18 @@ from src.services.opportunity_market_risk_policy import (
 )
 from src.services.paper_symbol_identity import canonical_paper_identity, stock_daily_variants
 from src.services.paper_strategy_policy import (
+    ENTRY_ANCHOR_POLICY_VERSION,
+    ENTRY_MODE_PULLBACK,
     ENTRY_TIMING_POLICY_VERSION,
     POLICY_VERSION as PAPER_STRATEGY_POLICY_VERSION,
+    derive_entry_anchor,
     entry_geometry_guard,
+    entry_validity_sessions,
     extension_atr_units,
     is_medium_down_short_spike,
     plan_holding_sessions_for_horizon,
     recent_spike_evidence,
+    recompute_anchored_band,
     setup_contract,
     setup_factor_policy,
     validate_risk_revision_geometry,
@@ -2468,6 +2473,24 @@ class PaperTradingService:
             if strategy_transition.get("reason") == "stale_report_older_than_strategy_observation"
             else "non_executable"
         )
+        entry_anchor = self._entry_anchor_evidence(
+            market=market or "unknown",
+            stock_code=stock_code,
+            session_date=report_session_date,
+            entry_low=risk_entry_low,
+            entry_high=risk_entry_high,
+            trading_style=effective_style,
+        )
+        descriptive.append({
+            "source": "paper_trading.entry_anchor",
+            "schema_version": ENTRY_ANCHOR_POLICY_VERSION,
+            "text": (
+                f"entry_mode={entry_anchor.get('entry_mode')} "
+                f"anchor={entry_anchor.get('anchor') or 'fixed_price'}"
+            ),
+            "anchor": entry_anchor,
+            "reason": "execution_policy" if entry_anchor.get("anchor") else "descriptive_only",
+        })
         fields = dict(
             plan_key=plan_key,
             plan_version=PLAN_VERSION,
@@ -5772,6 +5795,23 @@ class PaperTradingService:
             ),
             None,
         )
+        authority_superseded_by_newer_view = False
+        if (
+            authority is not None
+            and authority.status == "active"
+            and int(authority.id) not in open_plan_ids
+        ):
+            # 锚定计划可以跨多天有效；期间若有更新的报告结论已不是买入/加仓
+            # （观望、减仓、卖出），旧的入场计划随之作废。更新的报告仍是买入
+            # 但尚未可执行（如等待确认）时保留旧计划。
+            authority_created = getattr(authority, "report_created_at", None)
+            for newer in plans:
+                newer_created = getattr(newer, "report_created_at", None)
+                if newer.id == authority.id or authority_created is None or newer_created is None:
+                    continue
+                if newer_created > authority_created and str(newer.action or "").lower() not in {"buy", "add"}:
+                    authority_superseded_by_newer_view = True
+                    break
         for plan in plans:
             valid_for = getattr(plan, "valid_for_date", None)
             if valid_for is None:
@@ -5783,9 +5823,14 @@ class PaperTradingService:
                 authority is not None
                 and plan.id == authority.id
                 and plan.status == "active"
-                and current_session_date is not None
-                and valid_for is not None
-                and valid_for < current_session_date
+                and (
+                    authority_superseded_by_newer_view
+                    or (
+                        current_session_date is not None
+                        and valid_for is not None
+                        and (self._plan_valid_through(plan) or valid_for) < current_session_date
+                    )
+                )
             ):
                 plan.status = "expired"
                 plan.updated_at = now
@@ -9173,12 +9218,13 @@ class PaperTradingService:
                 required_passed=False,
             )
         phase_session_date = self._phase_session_date(phase)
-        if plan.status == "active" and getattr(plan, "valid_for_date", None) is not None and phase_session_date != plan.valid_for_date:
-            reason = (
-                "plan_not_yet_valid_for_session"
-                if phase_session_date < plan.valid_for_date
-                else "plan_expired_for_session"
-            )
+        validity_reason = (
+            self._plan_session_in_validity(plan, phase_session_date)
+            if plan.status == "active"
+            else None
+        )
+        if validity_reason is not None:
+            reason = validity_reason
             return self._persist_intraday_outcome(
                 plan=plan, position=None, now=now, bucket=bucket, quote=quote,
                 result="failed_closed" if reason == "plan_not_yet_valid_for_session" else "expired",
@@ -9236,6 +9282,10 @@ class PaperTradingService:
                 required_passed=False,
             )
         assert price is not None
+        anchor_ctx = self._anchored_entry_context(plan, prior_bars)
+        if anchor_ctx is not None:
+            rules = self._anchor_adjust_rules(rules, anchor_ctx)
+            evidence["entry_anchor"] = anchor_ctx
         session_date = self._phase_session_date(phase)
         if (
             self._opening_confirmation_required(plan=plan, phase=phase)
@@ -9311,12 +9361,29 @@ class PaperTradingService:
             reasons.append("risk_reward_below_policy")
         if entry_timing["exclude"]:
             reasons.append("medium_down_short_spike")
+        if anchor_ctx is not None and anchor_ctx.get("entry_mode") == ENTRY_MODE_PULLBACK:
+            # 回踩型：当天碰过区间，尾盘站回支撑之上才成交；盘中只记录“已触及”。
+            day_low = self._safe_price(getattr(quote, "low", None)) or price
+            touch_reason = self._pullback_touch_reason(anchor_ctx, min(day_low, price))
+            window_open = self._pullback_confirmation_window_open(plan, phase)
+            evidence["pullback_confirmation"] = {
+                "day_low": day_low,
+                "touched": touch_reason is None,
+                "window_open": window_open,
+                "support": anchor_ctx.get("support"),
+                "confirm_ceiling": anchor_ctx.get("confirm_ceiling"),
+            }
+            if touch_reason is not None:
+                reasons.append(touch_reason)
+            elif not window_open:
+                reasons.append("pullback_touched_awaiting_close_confirmation")
         selected_leg = None
         if not reasons:
             selected_leg, leg_reason = self._select_entry_leg_for_fill(
                 plan=plan,
                 price=price,
                 prior_bars=prior_bars,
+                anchor_ctx=anchor_ctx,
             )
             evidence["selected_entry_leg"] = selected_leg
             if selected_leg is None:
@@ -9374,8 +9441,23 @@ class PaperTradingService:
             entry_leg=dict(chosen.get("entry_leg") or {}) if should_open else None,
         )
 
-    def _select_entry_leg_for_fill(self, *, plan, price: float, prior_bars: Sequence[Mapping[str, Any]]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    def _select_entry_leg_for_fill(
+        self,
+        *,
+        plan,
+        price: float,
+        prior_bars: Sequence[Mapping[str, Any]],
+        anchor_ctx: Optional[Mapping[str, Any]] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         legs = self._plan_entry_legs(plan)
+        if anchor_ctx is not None:
+            # 只有首笔建仓区间对应锚点；加仓腿有自己的价位，保持原样。
+            legs = [
+                {**leg, "price_rules": self._anchor_adjust_rules(leg.get("price_rules") or [], anchor_ctx)}
+                if str(leg.get("role") or "initial").lower() == "initial"
+                else leg
+                for leg in legs
+            ]
         if not legs:
             return None, "missing_entry_legs"
         with self.db.get_session() as session:
@@ -10954,10 +11036,21 @@ class PaperTradingService:
         re.IGNORECASE,
     )
 
+    # Invalidation/exit clauses ("若放量跌破91元，放弃低吸并转为风控观察") describe when
+    # NOT to buy; parsing their volume wording as an entry requirement would demand
+    # a volume surge on the very pullback the plan is waiting for.
+    _EXIT_CONDITION_PATTERN = re.compile(
+        r"(?<![不未没])跌破|(?<![不未没])破位|放弃|止损|离场|清仓|卖出|减仓|转为风控|风控观察|失效|作废"
+        r"|(?:break(?:s)?|close(?:s)?)\s+below|stop[\s-]*loss|invalidat|abandon|\bexit\b",
+        re.IGNORECASE,
+    )
+
     def _condition_outside_entry_scope(self, text: str, *, band_ceiling: Optional[float]) -> Optional[str]:
         """Return a reason when a watch condition is not about the initial band entry."""
 
         compact = str(text or "")
+        if self._EXIT_CONDITION_PATTERN.search(compact):
+            return "exit_condition_not_entry_rule"
         if self._ADD_ON_CONDITION_PATTERN.search(compact):
             return "add_on_condition_not_entry_rule"
         if band_ceiling is not None:
@@ -11170,6 +11263,9 @@ class PaperTradingService:
             evaluation.evidence_json = self._json_dumps(evidence)
             if existing is None:
                 session.add(evaluation)
+            if result == "expired" and db_plan.status == "active":
+                db_plan.status = "expired"
+                db_plan.updated_at = utc_naive_now()
             event = None
             if result == "triggered" and current is not None:
                 legacy_leg = self._plan_entry_legs(db_plan)[0] if self._plan_entry_legs(db_plan) else {"leg_id": "legacy_entry", "allocation_fraction": 1.0}
@@ -11496,6 +11592,17 @@ class PaperTradingService:
         if rules_error or not rules:
             return "failed_closed", [rules_error or "missing_rules"], {}, current
         evidence: Dict[str, Any] = {"bar_date": eval_date.isoformat(), "close": current["close"], "rules": []}
+        anchor_ctx = self._anchored_entry_context(plan, prior)
+        if anchor_ctx is not None:
+            evidence["entry_anchor"] = anchor_ctx
+            if anchor_ctx.get("entry_mode") == ENTRY_MODE_PULLBACK:
+                if float(current["close"]) < float(anchor_ctx["support_break_floor"]):
+                    # 收盘跌破支撑：回踩逻辑被破坏，计划作废（不是跌破止损才作废）。
+                    return "expired", ["anchor_support_broken"], evidence, current
+                touch_reason = self._pullback_touch_reason(anchor_ctx, self._safe_price(current.get("low")))
+                if touch_reason is not None:
+                    return "not_triggered", [touch_reason], evidence, current
+            rules = self._anchor_adjust_rules(rules, anchor_ctx)
         reasons: List[str] = []
         all_passed = True
         for rule in rules:
@@ -12001,6 +12108,191 @@ class PaperTradingService:
         except (TypeError, ValueError):
             value = 0
         return max(1, value) if value > 0 else self.strategy_entry_confirmation_sessions
+
+    def _entry_anchor_evidence(
+        self,
+        *,
+        market: str,
+        stock_code: str,
+        session_date: Optional[date],
+        entry_low: Optional[float],
+        entry_high: Optional[float],
+        trading_style: Optional[str],
+    ) -> Dict[str, Any]:
+        """把报告给的入场区间落到均线/前低/近期高点上，后续按锚点重算区间。
+
+        纯行情推导，不经过大模型；没有可用行情或区间不贴任何结构位时，锚点为
+        空，计划仍按报告日的固定价格执行。
+        """
+
+        bars: List[Dict[str, Any]] = []
+        if session_date is not None and self.repo is not None:
+            try:
+                rows = self.repo.daily_bars(
+                    str(market or "cn"),
+                    stock_code,
+                    session_date,
+                    limit=self._analysis_window_sessions_for_identity(str(market or "cn"), stock_code),
+                )
+                bars = [
+                    {
+                        "date": row.date,
+                        "high": row.high,
+                        "low": row.low,
+                        "close": row.close,
+                    }
+                    for row in rows
+                    if not getattr(row, "_paper_variant_conflict", False)
+                ]
+            except Exception:
+                bars = []
+        reference_price = float(bars[-1]["close"]) if bars and self._safe_price(bars[-1].get("close")) else None
+        evidence = derive_entry_anchor(
+            bars,
+            entry_low=entry_low,
+            entry_high=entry_high,
+            reference_price=reference_price,
+        )
+        evidence["validity_sessions"] = entry_validity_sessions(
+            evidence.get("entry_mode"),
+            trading_style,
+            anchored=bool(evidence.get("anchor")),
+        )
+        return evidence
+
+    # 回踩确认：尾盘价格站回支撑上方、且不高于区间上沿 1% 才成交。
+    PULLBACK_CONFIRM_CHASE_PCT = 1.0
+    # 收盘跌破支撑超过该比例视为支撑失效，计划作废。
+    ANCHOR_SUPPORT_BREAK_PCT = 1.0
+    # 回踩型只在收盘前这段时间内允许盘中成交（A 股 14:45 之后）。
+    PULLBACK_CONFIRM_WINDOW_MINUTES = 15
+
+    def _plan_entry_anchor(self, plan) -> Optional[Dict[str, Any]]:
+        """计划生成时记录的锚点；未锚定（固定价）的计划返回 None。"""
+
+        items, error = self._json_list(getattr(plan, "descriptive_conditions_json", None))
+        if error:
+            return None
+        for item in items:
+            if not isinstance(item, Mapping) or item.get("source") != "paper_trading.entry_anchor":
+                continue
+            anchor = item.get("anchor")
+            if isinstance(anchor, Mapping) and anchor.get("anchor") and anchor.get("entry_mode"):
+                return dict(anchor)
+        return None
+
+    def _plan_valid_through(self, plan) -> Optional[date]:
+        """计划最后一个有效交易日：锚定计划按入场类型与风格兜底，其余只有 valid_for_date 一天。"""
+
+        valid_for = getattr(plan, "valid_for_date", None)
+        if valid_for is None:
+            return None
+        anchor = self._plan_entry_anchor(plan)
+        sessions = max(1, int((anchor or {}).get("validity_sessions") or 1))
+        through = valid_for
+        for _ in range(sessions - 1):
+            through = self._next_trading_session(plan.market, through)
+        return through
+
+    def _plan_session_in_validity(self, plan, session_date: Optional[date]) -> Optional[str]:
+        """None 表示当天在有效期内，否则返回 not-yet / expired 原因。"""
+
+        valid_for = getattr(plan, "valid_for_date", None)
+        if valid_for is None or session_date is None:
+            return None
+        if session_date < valid_for:
+            return "plan_not_yet_valid_for_session"
+        through = self._plan_valid_through(plan) or valid_for
+        if session_date > through:
+            return "plan_expired_for_session"
+        return None
+
+    def _anchored_entry_context(self, plan, prior_bars: Sequence[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+        """按锚点用截至上一交易日的完整日线重算今天的入场区间。"""
+
+        anchor = self._plan_entry_anchor(plan)
+        if not anchor:
+            return None
+        completed = [
+            bar for bar in prior_bars or []
+            if isinstance(bar, Mapping) and bar.get("is_complete", True) is not False
+        ]
+        band = recompute_anchored_band(anchor, completed)
+        report_band = anchor.get("report_band") or []
+        if band is None or len(report_band) != 2:
+            return None
+        report_mid = (float(report_band[0]) + float(report_band[1])) / 2.0
+        if report_mid <= 0:
+            return None
+        ratio = ((band["low"] + band["high"]) / 2.0) / report_mid
+        support = float(band["anchor_value"])
+        return {
+            "policy_version": ENTRY_ANCHOR_POLICY_VERSION,
+            "entry_mode": anchor.get("entry_mode"),
+            "anchor": anchor.get("anchor"),
+            "support": round(support, 4),
+            "band": band,
+            "ratio": round(ratio, 6),
+            "report_band": list(report_band),
+            "confirm_ceiling": round(max(band["high"], support) * (1.0 + self.PULLBACK_CONFIRM_CHASE_PCT / 100.0), 4),
+            "support_break_floor": round(support * (1.0 - self.ANCHOR_SUPPORT_BREAK_PCT / 100.0), 4),
+        }
+
+    def _anchor_adjust_rules(self, rules: Sequence[Any], ctx: Optional[Mapping[str, Any]]) -> List[Any]:
+        """把报告日的价格区间平移到今天的结构位；回踩型改为“支撑之上、区间上沿 +1% 之内”。"""
+
+        if not ctx:
+            return list(rules or [])
+        adjusted: List[Any] = []
+        for rule in rules or []:
+            if not (isinstance(rule, Mapping) and rule.get("type") == "close_between"):
+                adjusted.append(rule)
+                continue
+            try:
+                ratio = float(ctx["ratio"])
+                # 锚点未移动时（仅有四舍五入误差）保留报告原价，避免边界价被误判越界。
+                if abs(ratio - 1.0) < 1e-4:
+                    ratio = 1.0
+                low = float(rule["low"]) * ratio
+                high = float(rule["high"]) * ratio
+            except (KeyError, TypeError, ValueError):
+                adjusted.append(rule)
+                continue
+            if ctx.get("entry_mode") == ENTRY_MODE_PULLBACK:
+                support = float(ctx["support"])
+                low = support
+                high = max(high, support) * (1.0 + self.PULLBACK_CONFIRM_CHASE_PCT / 100.0)
+            item = dict(rule)
+            item.update({
+                "low": round(low, 4),
+                "high": round(high, 4),
+                "anchor_adjusted": True,
+                "report_low": rule.get("low"),
+                "report_high": rule.get("high"),
+            })
+            adjusted.append(item)
+        return adjusted
+
+    def _pullback_touch_reason(self, ctx: Optional[Mapping[str, Any]], day_low: Optional[float]) -> Optional[str]:
+        """回踩型必须当天最低价碰到过区间上沿，否则不是“回踩后站回”。"""
+
+        if not ctx or ctx.get("entry_mode") != ENTRY_MODE_PULLBACK:
+            return None
+        touch_high = float((ctx.get("band") or {}).get("high") or 0)
+        if day_low is None or touch_high <= 0:
+            return "pullback_touch_unavailable"
+        return None if float(day_low) <= touch_high else "pullback_not_touched"
+
+    def _pullback_confirmation_window_open(self, plan, phase) -> bool:
+        local_time = getattr(phase, "market_local_time", None)
+        close_time = MARKET_REGULAR_CLOSE.get(str(getattr(plan, "market", "") or "").lower())
+        if not isinstance(local_time, datetime) or close_time is None:
+            return False
+        start = (
+            datetime.combine(local_time.date(), close_time)
+            - timedelta(minutes=self.PULLBACK_CONFIRM_WINDOW_MINUTES)
+        ).time()
+        return start <= local_time.time().replace(tzinfo=None) <= close_time
 
     def _entry_timing(self, plan, price: float, prior_bars) -> Dict[str, Any]:
         """入场时机：中期下跌中的急拉不买；延伸过度或近期单日暴涨只开试探仓。"""
@@ -12627,14 +12919,11 @@ class PaperTradingService:
         valid_for = getattr(plan, "valid_for_date", None)
         if valid_for is None:
             return None
-        if eval_date == valid_for:
+        reason = self._plan_session_in_validity(plan, eval_date)
+        if reason is None:
             return None
-        reason = (
-            "plan_not_yet_valid_for_session"
-            if eval_date < valid_for
-            else "plan_expired_for_session"
-        )
-        result = "failed_closed" if eval_date < valid_for else "expired"
+        result = "failed_closed" if reason == "plan_not_yet_valid_for_session" else "expired"
+        valid_through = self._plan_valid_through(plan) or valid_for
         return (
             result,
             [reason],
@@ -12643,6 +12932,7 @@ class PaperTradingService:
                 "policy": "valid_for_date_required",
                 "evaluation_date": eval_date.isoformat(),
                 "valid_for_date": valid_for.isoformat(),
+                "valid_through_date": valid_through.isoformat(),
             },
         )
 
@@ -17024,6 +17314,63 @@ class PaperTradingService:
             "created_at": row.created_at.isoformat() if row.created_at else None,
             "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         }
+
+
+ACTIVE_STYLE_THESIS_STATES = ("candidate", "entry_active", "position_monitoring")
+ACTIVE_STYLE_LOOKBACK_DAYS = 7
+
+
+def active_thesis_trading_style(
+    db: Any,
+    *,
+    market: Optional[str],
+    stock_code: Optional[str],
+    now: Optional[datetime] = None,
+) -> Optional[str]:
+    """Trading style of the stock's live strategy thesis, if any.
+
+    A stock picked by the opportunity pool is analysed under the pool's style
+    (e.g. short_swing).  A later analysis from another entry point (watchlist,
+    holdings, "run now") has no selection context and would otherwise fall back
+    to the configured base style, opening a second thesis that restarts the
+    confirmation count.  Inheriting the live thesis' style keeps one thesis.
+    """
+
+    identity = canonical_paper_identity(str(market or "").strip().lower(), stock_code or "")
+    if db is None or identity is None:
+        return None
+    canonical_market, canonical_code = identity
+    # Thesis timestamps are naive UTC.
+    since = (now or datetime.now(timezone.utc).replace(tzinfo=None)) - timedelta(days=ACTIVE_STYLE_LOOKBACK_DAYS)
+    try:
+        from src.storage import PaperStrategyThesis
+
+        with db.get_session() as session:
+            row = session.execute(
+                select(PaperStrategyThesis.trading_style)
+                .where(
+                    PaperStrategyThesis.market == canonical_market,
+                    PaperStrategyThesis.stock_code == canonical_code,
+                    PaperStrategyThesis.state.in_(ACTIVE_STYLE_THESIS_STATES),
+                    PaperStrategyThesis.updated_at >= since,
+                )
+                # The most advanced live thesis wins over a newer "candidate" one
+                # (which may itself be a duplicate opened under the wrong style).
+                .order_by(
+                    case(
+                        (PaperStrategyThesis.state == "position_monitoring", 0),
+                        (PaperStrategyThesis.state == "entry_active", 1),
+                        else_=2,
+                    ),
+                    PaperStrategyThesis.updated_at.desc(),
+                    PaperStrategyThesis.id.desc(),
+                )
+                .limit(1)
+            ).scalar_one_or_none()
+    except Exception:  # pragma: no cover - lookup is best effort
+        return None
+    style = str(row or "").strip().lower()
+    return style if style in TRADING_STYLE_SETTINGS else None
 
 
 def resolve_paper_trading_style_context(

@@ -26,6 +26,7 @@ from api.v1.endpoints import (
     portfolio,
     paper_trading,
     stocks,
+    strategy_review,
     system_config,
     usage,
 )
@@ -122,6 +123,12 @@ router.include_router(
     market_opportunities.router,
     prefix="/market-opportunities",
     tags=["MarketOpportunities"]
+)
+
+router.include_router(
+    strategy_review.router,
+    prefix="/strategy-review",
+    tags=["StrategyReview"]
 )
 
 router.include_router(

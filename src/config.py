@@ -1225,6 +1225,10 @@ class Config:
     # 现价高于 MA20 超过 N 倍 ATR14 视为延伸过度，只按试探仓比例开仓（0 表示不限制）。
     entry_extension_atr: float = 2.0
     entry_extension_pilot_fraction: float = 0.34
+    # 每周六自动生成策略效果评估（只出报告和建议，不改参数）；补拉日线的上限只限制网络请求次数。
+    strategy_review_enabled: bool = True
+    strategy_review_notify_enabled: bool = True
+    strategy_review_fetch_limit: int = 200
     # 机会池专用交易风格；空串表示沿用 PAPER_TRADING_STYLE。驱动机会池筛选与其触发的个股分析，
     # 机会池来源的模拟计划冻结该风格；不改变主账户基础风格、自选股计划和现有持仓。
     market_opportunity_style: str = ""
@@ -2672,6 +2676,21 @@ class Config:
                 field_name='ENTRY_EXTENSION_ATR',
                 minimum=0.0,
                 maximum=20.0,
+            ),
+            strategy_review_enabled=parse_env_bool(
+                cls._resolve_env_value('STRATEGY_REVIEW_ENABLED', default='true', prefer_env_file=True),
+                True,
+            ),
+            strategy_review_notify_enabled=parse_env_bool(
+                cls._resolve_env_value('STRATEGY_REVIEW_NOTIFY_ENABLED', default='true', prefer_env_file=True),
+                True,
+            ),
+            strategy_review_fetch_limit=parse_env_int(
+                cls._resolve_env_value('STRATEGY_REVIEW_FETCH_LIMIT', default='200', prefer_env_file=True),
+                200,
+                field_name='STRATEGY_REVIEW_FETCH_LIMIT',
+                minimum=0,
+                maximum=2000,
             ),
             entry_extension_pilot_fraction=parse_env_float(
                 cls._resolve_env_value('ENTRY_EXTENSION_PILOT_FRACTION', default='0.34', prefer_env_file=True),
